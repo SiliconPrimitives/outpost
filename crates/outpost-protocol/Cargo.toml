@@ -1,0 +1,12 @@
+[package]
+name = "outpost-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

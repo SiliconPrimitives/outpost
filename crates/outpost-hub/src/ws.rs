@@ -1,0 +1,490 @@
+use crate::http::check_bearer_token;
+use crate::state::HubState;
+use axum::{
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use outpost_protocol::*;
+use semver::Version;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+pub async fn ws_worker_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<Arc<HubState>>,
+) -> impl IntoResponse {
+    if !check_bearer_token(&headers, state.config.worker_token.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| handle_peer_socket(socket, state, PeerRole::Worker))
+}
+
+pub async fn ws_client_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<Arc<HubState>>,
+) -> impl IntoResponse {
+    if !check_bearer_token(&headers, state.config.client_token.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| handle_peer_socket(socket, state, PeerRole::Client))
+}
+
+async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expected_role: PeerRole) {
+    // Step 1: Expect Hello handshake
+    let hello = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
+        Ok(Some(Ok(Message::Text(txt)))) => match serde_json::from_str::<HandshakeMessage>(&txt) {
+            Ok(HandshakeMessage::Hello(h)) => h,
+            _ => {
+                let _ = socket.close().await;
+                return;
+            }
+        },
+        _ => {
+            let _ = socket.close().await;
+            return;
+        }
+    };
+
+    if hello.role != expected_role {
+        let reject = HandshakeMessage::HelloReject(HelloReject {
+            code: ErrorCode::InvalidParams,
+            hub_protocol_version: PROTOCOL_VERSION.to_string(),
+            hub_app_version: APP_VERSION.to_string(),
+            message: format!("expected role {:?}, got {:?}", expected_role, hello.role),
+        });
+        let _ = socket
+            .send(Message::Text(serde_json::to_string(&reject).unwrap().into()))
+            .await;
+        let _ = socket.close().await;
+        return;
+    }
+
+    let hub_proto = protocol_version();
+    let hub_app = app_version();
+    let peer_proto = match Version::parse(&hello.protocol_version) {
+        Ok(v) => v,
+        Err(e) => {
+            let reject = HandshakeMessage::HelloReject(HelloReject {
+                code: ErrorCode::IncompatibleProtocol,
+                hub_protocol_version: PROTOCOL_VERSION.to_string(),
+                hub_app_version: APP_VERSION.to_string(),
+                message: format!("invalid protocol_version '{}': {e}", hello.protocol_version),
+            });
+            let _ = socket
+                .send(Message::Text(serde_json::to_string(&reject).unwrap().into()))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+    let peer_app = Version::parse(&hello.app_version).unwrap_or_else(|_| Version::new(0, 0, 0));
+
+    let update_status = evaluate_peer_versions(&hub_proto, &hub_app, &peer_proto, &peer_app);
+    if update_status == UpdateStatus::Incompatible {
+        let reason = format!(
+            "Incompatible protocol: peer is {} (app {}), hub is {} (app {}). Hub major must equal peer major and hub minor must be >= peer minor.",
+            hello.protocol_version, hello.app_version, PROTOCOL_VERSION, APP_VERSION
+        );
+        warn!(peer_id = %hello.peer_id, role = ?hello.role, %reason, "rejected incompatible peer");
+        state
+            .record_incompatible_peer(IncompatiblePeerRecord {
+                timestamp: Utc::now(),
+                peer_id: hello.peer_id.clone(),
+                role: hello.role,
+                protocol_version: hello.protocol_version.clone(),
+                app_version: hello.app_version.clone(),
+                reason: reason.clone(),
+            })
+            .await;
+        let reject = HandshakeMessage::HelloReject(HelloReject {
+            code: ErrorCode::IncompatibleProtocol,
+            hub_protocol_version: PROTOCOL_VERSION.to_string(),
+            hub_app_version: APP_VERSION.to_string(),
+            message: reason,
+        });
+        let _ = socket
+            .send(Message::Text(serde_json::to_string(&reject).unwrap().into()))
+            .await;
+        let _ = socket.close().await;
+        return;
+    }
+
+    let msg_text = if update_status == UpdateStatus::OutdatedCompatible {
+        warn!(
+            peer_id = %hello.peer_id,
+            role = ?hello.role,
+            peer_protocol = %hello.protocol_version,
+            peer_app = %hello.app_version,
+            hub_protocol = PROTOCOL_VERSION,
+            hub_app = APP_VERSION,
+            "connected peer is outdated (compatible); consider updating"
+        );
+        format!(
+            "Connected (outdated compatible: peer app {} / protocol {}, hub app {} / protocol {})",
+            hello.app_version, hello.protocol_version, APP_VERSION, PROTOCOL_VERSION
+        )
+    } else {
+        "Connected".to_string()
+    };
+
+    let ack = HandshakeMessage::HelloAck(HelloAck {
+        hub_protocol_version: PROTOCOL_VERSION.to_string(),
+        hub_app_version: APP_VERSION.to_string(),
+        update_status,
+        heartbeat_interval_ms: state.config.heartbeat_interval_ms,
+        message: msg_text,
+    });
+    if socket
+        .send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let conn_id = Uuid::new_v4();
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<Message>(256);
+
+    let writer = tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            if ws_sink.send(m).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    match expected_role {
+        PeerRole::Worker => {
+            let worker_id = hello.peer_id.clone();
+            state
+                .register_worker(
+                    worker_id.clone(),
+                    conn_id,
+                    hello.protocol_version,
+                    hello.app_version,
+                    update_status,
+                    hello.traits,
+                    tx.clone(),
+                )
+                .await;
+            info!(worker_id = %worker_id, %conn_id, "worker registered");
+
+            while let Some(Ok(frame)) = ws_stream.next().await {
+                match frame {
+                    Message::Text(text) => {
+                        if let Ok(wire) = serde_json::from_str::<WireMessage>(&text) {
+                            match wire {
+                                WireMessage::Res { .. } => {
+                                    state.resolve_worker_rpc(wire).await;
+                                }
+                                WireMessage::Evt { event, data } => {
+                                    if event == "heartbeat" {
+                                        state.record_worker_heartbeat(&worker_id, conn_id).await;
+                                    } else if event == "task_finished" {
+                                        if let (Some(sid), Some(active)) = (
+                                            data.get("session_id").and_then(|v| v.as_str()),
+                                            data.get("active_tasks").and_then(|v| v.as_u64()),
+                                        ) {
+                                            state
+                                                .update_session_after_exec(
+                                                    sid,
+                                                    None,
+                                                    Some(active as usize),
+                                                    None,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                WireMessage::Req { id, method, .. } => {
+                                    let resp = WireMessage::err(
+                                        id,
+                                        RpcError::new(
+                                            ErrorCode::UnsupportedOperation,
+                                            format!("hub does not handle worker request '{method}'"),
+                                        ),
+                                    );
+                                    let _ = tx
+                                        .send(Message::Text(
+                                            serde_json::to_string(&resp).unwrap().into(),
+                                        ))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Message::Binary(bin) => {
+                        state.relay_binary_frame(conn_id, bin.to_vec()).await;
+                    }
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                        state.record_worker_heartbeat(&worker_id, conn_id).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+
+            state.unregister_worker(&worker_id, conn_id).await;
+            info!(worker_id = %worker_id, %conn_id, "worker disconnected");
+        }
+        PeerRole::Client => {
+            let peer_id = hello.peer_id.clone();
+            state
+                .register_client(
+                    conn_id,
+                    peer_id.clone(),
+                    hello.protocol_version,
+                    hello.app_version,
+                    update_status,
+                    tx.clone(),
+                )
+                .await;
+            info!(client_id = %peer_id, %conn_id, "client connected");
+
+            while let Some(Ok(frame)) = ws_stream.next().await {
+                match frame {
+                    Message::Text(text) => {
+                        if let Ok(WireMessage::Req { id, method, params }) =
+                            serde_json::from_str::<WireMessage>(&text)
+                        {
+                            let st = state.clone();
+                            let tx_clone = tx.clone();
+                            tokio::spawn(async move {
+                                let response = match handle_client_rpc(
+                                    &st,
+                                    conn_id,
+                                    &tx_clone,
+                                    &method,
+                                    params,
+                                )
+                                .await
+                                {
+                                    Ok(val) => WireMessage::ok(id, val),
+                                    Err(err) => WireMessage::err(id, err),
+                                };
+                                let _ = tx_clone
+                                    .send(Message::Text(
+                                        serde_json::to_string(&response).unwrap().into(),
+                                    ))
+                                    .await;
+                            });
+                        }
+                    }
+                    Message::Binary(bin) => {
+                        state.relay_binary_frame(conn_id, bin.to_vec()).await;
+                    }
+                    Message::Ping(p) => {
+                        let _ = tx.send(Message::Pong(p)).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+
+            state.unregister_client(conn_id).await;
+            debug!(client_id = %peer_id, %conn_id, "client disconnected");
+        }
+    }
+
+    writer.abort();
+}
+
+fn attach_session_notice(val: &mut Value, notice: Option<String>) {
+    if let Some(n) = notice {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("session_notice".to_string(), Value::String(n));
+        }
+    }
+}
+
+async fn handle_client_rpc(
+    state: &Arc<HubState>,
+    client_conn_id: Uuid,
+    client_tx: &mpsc::Sender<Message>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "hub.info" => Ok(serde_json::to_value(state.hub_info().await).unwrap()),
+        "hub.list_workers" => {
+            let p: ListWorkersParams = serde_json::from_value(params).unwrap_or_default();
+            Ok(serde_json::to_value(state.list_workers(p).await).unwrap())
+        }
+        "session.start" => {
+            let p: StartSessionParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+            let res = state.start_session(client_conn_id, p).await?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "session.status" => {
+            let p: SessionStatusParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+            let res = state.session_status(&p.session_id).await?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        "session.end" => {
+            let p: EndSessionParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
+            let res = state.purge_session(&p.session_id).await?;
+            Ok(serde_json::to_value(res).unwrap())
+        }
+        // Standard forwarded session tools
+        "session.run_command"
+        | "session.manage_task"
+        | "session.read_file"
+        | "session.write_file"
+        | "session.edit_file"
+        | "session.list_dir"
+        | "session.find_files"
+        | "session.grep"
+        | "session.git_refs" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing session_id"))?
+                .to_string();
+            let (worker_id, notice) = state
+                .ensure_session_active(&session_id, client_conn_id, None)
+                .await?;
+            let worker_method = method.replacen("session.", "worker.", 1);
+            let timeout = if method == "session.run_command" {
+                let wait_ms = params.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+                Duration::from_millis(wait_ms.saturating_add(30_000))
+            } else {
+                Duration::from_secs(60)
+            };
+            let mut val = state
+                .call_worker(&worker_id, &worker_method, params, timeout)
+                .await?;
+            let new_cwd = val.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let active_tasks = val
+                .get("active_tasks")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            state
+                .update_session_after_exec(&session_id, new_cwd, active_tasks, None)
+                .await;
+            attach_session_notice(&mut val, notice);
+            Ok(val)
+        }
+        // Client -> Worker binary uploads
+        "session.put_file_prepare" | "session.git_sync_push_prepare" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing session_id"))?
+                .to_string();
+            let (worker_id, notice) = state
+                .ensure_session_active(&session_id, client_conn_id, None)
+                .await?;
+            let worker_method = method.replacen("session.", "worker.", 1);
+            let mut val = state
+                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(30))
+                .await?;
+            if let Some(stream_id_str) = val.get("stream_id").and_then(|v| v.as_str()) {
+                if let Ok(stream_id) = Uuid::parse_str(stream_id_str) {
+                    let worker_tx = {
+                        let inner = state.inner.lock().await;
+                        inner
+                            .workers
+                            .get(&worker_id)
+                            .and_then(|w| w.ws_tx.clone())
+                    };
+                    if let Some(wtx) = worker_tx {
+                        state
+                            .register_stream_route(stream_id, client_conn_id, wtx)
+                            .await;
+                    }
+                }
+            }
+            attach_session_notice(&mut val, notice);
+            Ok(val)
+        }
+        "session.put_file_commit" | "session.git_sync_push_commit" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing session_id"))?
+                .to_string();
+            let stream_id = params
+                .get("stream_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let (worker_id, _) = state
+                .ensure_session_active(&session_id, client_conn_id, None)
+                .await?;
+            let worker_method = method.replacen("session.", "worker.", 1);
+            let res = state
+                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(120))
+                .await;
+            if let Some(sid) = stream_id {
+                state.remove_stream_route(&sid).await;
+            }
+            let val = res?;
+            let synced_repo = val
+                .get("remote_repo_path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            state
+                .update_session_after_exec(&session_id, None, None, synced_repo)
+                .await;
+            Ok(val)
+        }
+        // Worker -> Client binary downloads
+        "session.fetch_file" | "session.git_sync_pull" => {
+            let session_id = params
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing session_id"))?
+                .to_string();
+            let stream_id = params
+                .get("stream_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing valid stream_id"))?;
+            let (worker_id, notice) = state
+                .ensure_session_active(&session_id, client_conn_id, None)
+                .await?;
+            let worker_conn_id = {
+                let inner = state.inner.lock().await;
+                inner
+                    .workers
+                    .get(&worker_id)
+                    .map(|w| w.conn_id)
+                    .ok_or_else(|| RpcError::new(ErrorCode::WorkerOffline, "worker offline"))?
+            };
+            state
+                .register_stream_route(stream_id, worker_conn_id, client_tx.clone())
+                .await;
+            let worker_method = method.replacen("session.", "worker.", 1);
+            let res = state
+                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(120))
+                .await;
+            state.remove_stream_route(&stream_id).await;
+            let mut val = res?;
+            state
+                .update_session_after_exec(&session_id, None, None, None)
+                .await;
+            attach_session_notice(&mut val, notice);
+            Ok(val)
+        }
+        _ => Err(RpcError::new(
+            ErrorCode::UnsupportedOperation,
+            format!("unknown method '{method}'"),
+        )),
+    }
+}

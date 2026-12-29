@@ -1,0 +1,19 @@
+# Example Outpost Worker configuration
+worker_id = "arm64-sbc-01"
+hub_url = "ws://127.0.0.1:8443/ws/worker"
+# token = "change-me-worker-secret"
+data_dir = "/home/user/.outpost-worker"
+
+# Optional: inject shared build cache env vars into new sessions
+[default_env]
+# CARGO_TARGET_DIR = "/home/user/.outpost-worker/shared-cargo-target"
+
+# Optional: restrict file tools to specific directories (empty = unrestricted)
+# allowed_roots = ["/home/user/.outpost-worker", "/home/user/git"]
+
+[traits]
+tags = ["sbc", "hil"]
+
+[traits.attributes]
+board = "rpi5"
+rack = "bench-a"

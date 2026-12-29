@@ -1,0 +1,24 @@
+[package]
+name = "outpost-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+hex.workspace = true
+hostname.workspace = true
+ignore.workspace = true
+libc.workspace = true
+outpost-protocol.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+uuid.workspace = true

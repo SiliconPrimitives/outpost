@@ -1,0 +1,17 @@
+# Example Outpost Hub configuration
+listen = "0.0.0.0:8443"
+
+# Optional TLS (pure-Rust rustls)
+# tls_cert = "/etc/outpost/cert.pem"
+# tls_key = "/etc/outpost/key.pem"
+
+# Optional bearer tokens (can also be set via OUTPOST_*_TOKEN env vars)
+# worker_token = "change-me-worker-secret"
+# client_token = "change-me-client-secret"
+# admin_token = "change-me-admin-secret"
+
+heartbeat_interval_ms = 15000
+default_idle_lock_ttl_s = 300
+default_purge_ttl_s = 86400
+disconnect_grace_s = 60
+default_wait_timeout_ms = 30000

@@ -1,0 +1,1123 @@
+use crate::config::HubConfig;
+use axum::extract::ws::Message;
+use chrono::{DateTime, Utc};
+use outpost_protocol::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+pub type WsTx = mpsc::Sender<Message>;
+
+pub struct WorkerEntry {
+    pub worker_id: String,
+    pub conn_id: Uuid,
+    pub protocol_version: String,
+    pub app_version: String,
+    pub update_status: UpdateStatus,
+    pub traits: Traits,
+    pub status: WorkerStatus,
+    pub epoch: u64,
+    pub last_session_id: Option<String>,
+    pub active_session_id: Option<String>,
+    pub last_heartbeat_at: DateTime<Utc>,
+    pub ws_tx: Option<WsTx>,
+}
+
+pub struct ClientEntry {
+    pub conn_id: Uuid,
+    pub peer_id: String,
+    pub protocol_version: String,
+    pub app_version: String,
+    pub update_status: UpdateStatus,
+    pub ws_tx: WsTx,
+}
+
+pub struct SessionEntry {
+    pub session_id: String,
+    pub worker_id: String,
+    pub client_conn_id: Option<Uuid>,
+    pub state: SessionState,
+    pub workspace_dir: String,
+    pub cwd: String,
+    pub active_tasks: usize,
+    pub daemon_only_tasks: bool,
+    pub last_epoch: u64,
+    pub idle_lock_ttl_s: u64,
+    pub purge_ttl_s: u64,
+    pub persist_on_disconnect: bool,
+    pub max_detached_ttl_s: u64,
+    pub created_at: DateTime<Utc>,
+    pub last_active_at: DateTime<Utc>,
+    pub disconnected_at: Option<DateTime<Utc>>,
+    pub suspended_at: Option<DateTime<Utc>>,
+    pub stopped_tasks_on_suspend: usize,
+    pub synced_repos: Vec<String>,
+}
+
+#[derive(Clone)]
+pub enum WaitTarget {
+    SpecificWorker(String),
+    TraitQuery {
+        match_attrs: BTreeMap<String, String>,
+        tags: Vec<String>,
+    },
+}
+
+pub struct QueueWaiter {
+    pub ticket_id: String,
+    pub target: WaitTarget,
+    pub session_id: Option<String>,
+    pub notify: Option<oneshot::Sender<String>>,
+    pub enqueued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub struct StreamRoute {
+    pub sender_conn_id: Uuid,
+    pub target_tx: WsTx,
+}
+
+pub struct HubInner {
+    pub started_at: DateTime<Utc>,
+    pub workers: HashMap<String, WorkerEntry>,
+    pub clients: HashMap<Uuid, ClientEntry>,
+    pub sessions: HashMap<String, SessionEntry>,
+    pub wait_queue: VecDeque<QueueWaiter>,
+    pub pending_worker_rpcs: HashMap<Uuid, oneshot::Sender<WireMessage>>,
+    pub stream_routes: HashMap<Uuid, StreamRoute>,
+    pub recent_incompatible_peers: VecDeque<IncompatiblePeerRecord>,
+}
+
+pub struct HubState {
+    pub config: HubConfig,
+    pub inner: Mutex<HubInner>,
+}
+
+impl HubState {
+    pub fn new(config: HubConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            inner: Mutex::new(HubInner {
+                started_at: Utc::now(),
+                workers: HashMap::new(),
+                clients: HashMap::new(),
+                sessions: HashMap::new(),
+                wait_queue: VecDeque::new(),
+                pending_worker_rpcs: HashMap::new(),
+                stream_routes: HashMap::new(),
+                recent_incompatible_peers: VecDeque::new(),
+            }),
+        })
+    }
+
+    pub async fn record_incompatible_peer(&self, record: IncompatiblePeerRecord) {
+        let mut inner = self.inner.lock().await;
+        if inner.recent_incompatible_peers.len() >= self.config.max_incompatible_history {
+            inner.recent_incompatible_peers.pop_front();
+        }
+        inner.recent_incompatible_peers.push_back(record);
+    }
+
+    pub async fn register_worker(
+        &self,
+        worker_id: String,
+        conn_id: Uuid,
+        protocol_version: String,
+        app_version: String,
+        update_status: UpdateStatus,
+        traits: Traits,
+        ws_tx: WsTx,
+    ) {
+        let mut inner = self.inner.lock().await;
+        let now = Utc::now();
+        if let Some(existing) = inner.workers.get_mut(&worker_id) {
+            existing.conn_id = conn_id;
+            existing.protocol_version = protocol_version;
+            existing.app_version = app_version;
+            existing.update_status = update_status;
+            existing.traits = traits;
+            existing.last_heartbeat_at = now;
+            existing.ws_tx = Some(ws_tx);
+            existing.status = if existing.active_session_id.is_some() {
+                WorkerStatus::OnlineBusy
+            } else {
+                WorkerStatus::OnlineIdle
+            };
+        } else {
+            inner.workers.insert(
+                worker_id.clone(),
+                WorkerEntry {
+                    worker_id: worker_id.clone(),
+                    conn_id,
+                    protocol_version,
+                    app_version,
+                    update_status,
+                    traits,
+                    status: WorkerStatus::OnlineIdle,
+                    epoch: 0,
+                    last_session_id: None,
+                    active_session_id: None,
+                    last_heartbeat_at: now,
+                    ws_tx: Some(ws_tx),
+                },
+            );
+        }
+        Self::dispatch_queue_locked(&mut inner);
+    }
+
+    pub async fn unregister_worker(&self, worker_id: &str, conn_id: Uuid) {
+        let mut inner = self.inner.lock().await;
+        if let Some(w) = inner.workers.get_mut(worker_id) {
+            if w.conn_id == conn_id {
+                w.status = WorkerStatus::Offline;
+                w.ws_tx = None;
+                if let Some(sid) = w.active_session_id.take() {
+                    if let Some(s) = inner.sessions.get_mut(&sid) {
+                        if s.state == SessionState::Active {
+                            s.state = SessionState::Suspended;
+                            s.suspended_at = Some(Utc::now());
+                            s.active_tasks = 0;
+                        }
+                    }
+                }
+            }
+        }
+        inner.stream_routes.retain(|_, r| r.sender_conn_id != conn_id);
+    }
+
+    pub async fn record_worker_heartbeat(&self, worker_id: &str, conn_id: Uuid) {
+        let mut inner = self.inner.lock().await;
+        if let Some(w) = inner.workers.get_mut(worker_id) {
+            if w.conn_id == conn_id {
+                w.last_heartbeat_at = Utc::now();
+            }
+        }
+    }
+
+    pub async fn register_client(
+        &self,
+        conn_id: Uuid,
+        peer_id: String,
+        protocol_version: String,
+        app_version: String,
+        update_status: UpdateStatus,
+        ws_tx: WsTx,
+    ) {
+        let mut inner = self.inner.lock().await;
+        inner.clients.insert(
+            conn_id,
+            ClientEntry {
+                conn_id,
+                peer_id,
+                protocol_version,
+                app_version,
+                update_status,
+                ws_tx,
+            },
+        );
+    }
+
+    pub async fn unregister_client(&self, conn_id: Uuid) {
+        let mut inner = self.inner.lock().await;
+        inner.clients.remove(&conn_id);
+        inner.stream_routes.retain(|_, r| r.sender_conn_id != conn_id);
+        let now = Utc::now();
+        for s in inner.sessions.values_mut() {
+            if s.client_conn_id == Some(conn_id) && s.state == SessionState::Active {
+                s.disconnected_at = Some(now);
+            }
+        }
+    }
+
+    pub async fn resolve_worker_rpc(&self, msg: WireMessage) {
+        if let WireMessage::Res { id, .. } = &msg {
+            let tx = {
+                let mut inner = self.inner.lock().await;
+                inner.pending_worker_rpcs.remove(id)
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(msg);
+            }
+        }
+    }
+
+    pub async fn register_stream_route(&self, stream_id: Uuid, sender_conn_id: Uuid, target_tx: WsTx) {
+        let mut inner = self.inner.lock().await;
+        inner.stream_routes.insert(
+            stream_id,
+            StreamRoute {
+                sender_conn_id,
+                target_tx,
+            },
+        );
+    }
+
+    pub async fn remove_stream_route(&self, stream_id: &Uuid) {
+        let mut inner = self.inner.lock().await;
+        inner.stream_routes.remove(stream_id);
+    }
+
+    pub async fn relay_binary_frame(&self, sender_conn_id: Uuid, raw: Vec<u8>) {
+        let Ok(stream_id) = BinaryFrame::peek_stream_id(&raw) else {
+            return;
+        };
+        let target_tx = {
+            let inner = self.inner.lock().await;
+            inner
+                .stream_routes
+                .get(&stream_id)
+                .filter(|r| r.sender_conn_id == sender_conn_id)
+                .map(|r| r.target_tx.clone())
+        };
+        if let Some(tx) = target_tx {
+            let _ = tx.send(Message::Binary(raw.into())).await;
+        }
+    }
+
+    pub async fn call_worker(
+        &self,
+        worker_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (req_id, msg) = WireMessage::req(method, params);
+        let text = serde_json::to_string(&msg)
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+
+        let (rx, ws_tx) = {
+            let mut inner = self.inner.lock().await;
+            let Some(w) = inner.workers.get(worker_id) else {
+                return Err(RpcError::new(
+                    ErrorCode::WorkerNotFound,
+                    format!("worker '{worker_id}' not found"),
+                ));
+            };
+            if w.status == WorkerStatus::Offline {
+                return Err(RpcError::new(
+                    ErrorCode::WorkerOffline,
+                    format!("worker '{worker_id}' is offline"),
+                ));
+            }
+            let Some(tx) = w.ws_tx.clone() else {
+                return Err(RpcError::new(
+                    ErrorCode::WorkerOffline,
+                    format!("worker '{worker_id}' has no active connection"),
+                ));
+            };
+            let (otx, orx) = oneshot::channel();
+            inner.pending_worker_rpcs.insert(req_id, otx);
+            (orx, tx)
+        };
+
+        if ws_tx.send(Message::Text(text.into())).await.is_err() {
+            let mut inner = self.inner.lock().await;
+            inner.pending_worker_rpcs.remove(&req_id);
+            return Err(RpcError::new(
+                ErrorCode::WorkerOffline,
+                format!("failed to send RPC to worker '{worker_id}'"),
+            ));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(WireMessage::Res {
+                ok: true, result, ..
+            })) => Ok(result.unwrap_or(Value::Null)),
+            Ok(Ok(WireMessage::Res {
+                ok: false, error, ..
+            })) => Err(error.unwrap_or_else(|| {
+                RpcError::new(ErrorCode::InternalError, "worker returned unspecified error")
+            })),
+            Ok(Ok(_)) => Err(RpcError::new(
+                ErrorCode::InternalError,
+                "unexpected message type for worker RPC response",
+            )),
+            Ok(Err(_)) => Err(RpcError::new(
+                ErrorCode::WorkerOffline,
+                format!("worker '{worker_id}' disconnected while handling '{method}'"),
+            )),
+            Err(_) => {
+                let mut inner = self.inner.lock().await;
+                inner.pending_worker_rpcs.remove(&req_id);
+                Err(RpcError::new(
+                    ErrorCode::Timeout,
+                    format!("timed out waiting for worker '{worker_id}' on '{method}'"),
+                ))
+            }
+        }
+    }
+
+    /// Try to acquire a worker lock immediately or wait in the FIFO queue up to `wait_timeout`.
+    async fn acquire_worker_lock(
+        &self,
+        target: WaitTarget,
+        session_id: Option<String>,
+        wait_timeout: Duration,
+        existing_ticket: Option<String>,
+    ) -> Result<String, RpcError> {
+        let rx_opt;
+        let ticket_id;
+        {
+            let mut inner = self.inner.lock().await;
+            Self::prune_expired_waiters_locked(&mut inner);
+
+            // Check that at least one online matching worker exists
+            let any_online = match &target {
+                WaitTarget::SpecificWorker(wid) => match inner.workers.get(wid) {
+                    None => {
+                        return Err(RpcError::new(
+                            ErrorCode::WorkerNotFound,
+                            format!("worker '{wid}' not found"),
+                        ));
+                    }
+                    Some(w) if w.status == WorkerStatus::Offline => {
+                        return Err(RpcError::new(
+                            ErrorCode::WorkerOffline,
+                            format!("worker '{wid}' is offline"),
+                        ));
+                    }
+                    Some(_) => true,
+                },
+                WaitTarget::TraitQuery { match_attrs, tags } => inner.workers.values().any(|w| {
+                    w.status != WorkerStatus::Offline && w.traits.matches(match_attrs, tags)
+                }),
+            };
+
+            if !any_online {
+                return Err(RpcError::new(
+                    ErrorCode::NoMatchingWorker,
+                    "no online worker matches the requested traits",
+                ));
+            }
+
+            // Try immediate acquisition if no earlier waiter is ahead for the same worker
+            if let Some(wid) = Self::find_idle_worker_locked(&inner, &target) {
+                let w = inner.workers.get_mut(&wid).unwrap();
+                w.status = WorkerStatus::OnlineBusy;
+                w.active_session_id = session_id.clone();
+                if let Some(ref tid) = existing_ticket {
+                    inner.wait_queue.retain(|q| &q.ticket_id != tid);
+                }
+                return Ok(wid);
+            }
+
+            // Otherwise enqueue (or reuse existing ticket position)
+            let (tx, rx) = oneshot::channel();
+            let now = Utc::now();
+            let expires_at = now + chrono::Duration::seconds(300);
+
+            if let Some(tid) = existing_ticket {
+                if let Some(pos) = inner.wait_queue.iter().position(|q| q.ticket_id == tid) {
+                    inner.wait_queue[pos].notify = Some(tx);
+                    inner.wait_queue[pos].expires_at = expires_at;
+                    ticket_id = tid;
+                } else {
+                    ticket_id = format!("qt-{}", &Uuid::new_v4().to_string()[..8]);
+                    inner.wait_queue.push_back(QueueWaiter {
+                        ticket_id: ticket_id.clone(),
+                        target: target.clone(),
+                        session_id: session_id.clone(),
+                        notify: Some(tx),
+                        enqueued_at: now,
+                        expires_at,
+                    });
+                }
+            } else {
+                ticket_id = format!("qt-{}", &Uuid::new_v4().to_string()[..8]);
+                inner.wait_queue.push_back(QueueWaiter {
+                    ticket_id: ticket_id.clone(),
+                    target: target.clone(),
+                    session_id: session_id.clone(),
+                    notify: Some(tx),
+                    enqueued_at: now,
+                    expires_at,
+                });
+            }
+            rx_opt = Some(rx);
+        }
+
+        let rx = rx_opt.unwrap();
+        match tokio::time::timeout(wait_timeout, rx).await {
+            Ok(Ok(wid)) => Ok(wid),
+            _ => {
+                // Timed out waiting; keep ticket alive in queue (clearing active oneshot) and report BUSY
+                let mut inner = self.inner.lock().await;
+                let queue_position = inner
+                    .wait_queue
+                    .iter()
+                    .position(|q| q.ticket_id == ticket_id)
+                    .map(|p| p + 1)
+                    .unwrap_or(1);
+
+                if let Some(entry) = inner.wait_queue.iter_mut().find(|q| q.ticket_id == ticket_id) {
+                    entry.notify = None;
+                }
+
+                let details = Self::busy_details_locked(&inner, &target, &ticket_id, queue_position);
+                Err(RpcError::with_details(
+                    ErrorCode::WorkerBusy,
+                    "requested worker is currently busy; retry with queue_ticket_id or wait",
+                    details,
+                ))
+            }
+        }
+    }
+
+    fn busy_details_locked(
+        inner: &HubInner,
+        target: &WaitTarget,
+        ticket_id: &str,
+        queue_position: usize,
+    ) -> Value {
+        let now = Utc::now();
+        match target {
+            WaitTarget::SpecificWorker(wid) => {
+                let (active_tasks, holder_idle_s, holder_sid) = inner
+                    .workers
+                    .get(wid)
+                    .and_then(|w| w.active_session_id.as_ref())
+                    .and_then(|sid| inner.sessions.get(sid))
+                    .map(|s| {
+                        let idle = (now - s.last_active_at).num_seconds().max(0) as u64;
+                        (s.active_tasks, idle, Some(s.session_id.clone()))
+                    })
+                    .unwrap_or((0, 0, None));
+                json!({
+                    "worker_id": wid,
+                    "queue_ticket_id": ticket_id,
+                    "queue_position": queue_position,
+                    "active_tasks": active_tasks,
+                    "holder_idle_seconds": holder_idle_s,
+                    "holder_session_id": holder_sid,
+                    "free_alternatives": []
+                })
+            }
+            WaitTarget::TraitQuery { match_attrs, tags } => {
+                let free_alts: Vec<String> = inner
+                    .workers
+                    .values()
+                    .filter(|w| {
+                        w.status == WorkerStatus::OnlineIdle && w.traits.matches(match_attrs, tags)
+                    })
+                    .map(|w| w.worker_id.clone())
+                    .collect();
+                json!({
+                    "queue_ticket_id": ticket_id,
+                    "queue_position": queue_position,
+                    "free_alternatives": free_alts
+                })
+            }
+        }
+    }
+
+    fn find_idle_worker_locked(inner: &HubInner, target: &WaitTarget) -> Option<String> {
+        match target {
+            WaitTarget::SpecificWorker(wid) => inner
+                .workers
+                .get(wid)
+                .filter(|w| w.status == WorkerStatus::OnlineIdle && w.active_session_id.is_none())
+                .map(|w| w.worker_id.clone()),
+            WaitTarget::TraitQuery { match_attrs, tags } => inner
+                .workers
+                .values()
+                .filter(|w| {
+                    w.status == WorkerStatus::OnlineIdle
+                        && w.active_session_id.is_none()
+                        && w.traits.matches(match_attrs, tags)
+                })
+                .min_by_key(|w| w.epoch)
+                .map(|w| w.worker_id.clone()),
+        }
+    }
+
+    fn prune_expired_waiters_locked(inner: &mut HubInner) {
+        let now = Utc::now();
+        inner.wait_queue.retain(|q| q.expires_at > now);
+    }
+
+    fn dispatch_queue_locked(inner: &mut HubInner) {
+        Self::prune_expired_waiters_locked(inner);
+        let mut idx = 0;
+        while idx < inner.wait_queue.len() {
+            if inner.wait_queue[idx].notify.is_none() {
+                idx += 1;
+                continue;
+            }
+            let target = inner.wait_queue[idx].target.clone();
+            if let Some(wid) = Self::find_idle_worker_locked(inner, &target) {
+                let mut waiter = inner.wait_queue.remove(idx).unwrap();
+                if let Some(tx) = waiter.notify.take() {
+                    if let Some(w) = inner.workers.get_mut(&wid) {
+                        w.status = WorkerStatus::OnlineBusy;
+                        w.active_session_id = waiter.session_id.clone();
+                    }
+                    if tx.send(wid.clone()).is_err() {
+                        // Receiver was dropped; release worker immediately
+                        if let Some(w) = inner.workers.get_mut(&wid) {
+                            w.status = WorkerStatus::OnlineIdle;
+                            w.active_session_id = None;
+                        }
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    pub async fn start_session(
+        &self,
+        client_conn_id: Uuid,
+        params: StartSessionParams,
+    ) -> Result<StartSessionResult, RpcError> {
+        let session_id = format!("sess-{}", &Uuid::new_v4().to_string()[..12]);
+        let wait_timeout = Duration::from_millis(
+            params
+                .wait_timeout_ms
+                .unwrap_or(self.config.default_wait_timeout_ms),
+        );
+        let target = if let Some(ref wid) = params.worker_id {
+            WaitTarget::SpecificWorker(wid.clone())
+        } else {
+            WaitTarget::TraitQuery {
+                match_attrs: params.match_attrs.clone(),
+                tags: params.tags.clone(),
+            }
+        };
+
+        let worker_id = self
+            .acquire_worker_lock(
+                target,
+                Some(session_id.clone()),
+                wait_timeout,
+                params.queue_ticket_id.clone(),
+            )
+            .await?;
+
+        // Open session workspace on the worker
+        let open_res = self
+            .call_worker(
+                &worker_id,
+                "worker.session_open",
+                serde_json::to_value(WorkerSessionOpenParams {
+                    session_id: session_id.clone(),
+                    workspace: params.workspace.clone(),
+                    cwd: params.cwd.clone(),
+                })
+                .unwrap(),
+                Duration::from_secs(30),
+            )
+            .await;
+
+        let opened: WorkerSessionOpenResult = match open_res {
+            Ok(val) => serde_json::from_value(val)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?,
+            Err(e) => {
+                // Roll back lock
+                let mut inner = self.inner.lock().await;
+                if let Some(w) = inner.workers.get_mut(&worker_id) {
+                    if w.active_session_id.as_deref() == Some(session_id.as_str()) {
+                        w.active_session_id = None;
+                        if w.status == WorkerStatus::OnlineBusy {
+                            w.status = WorkerStatus::OnlineIdle;
+                        }
+                    }
+                }
+                Self::dispatch_queue_locked(&mut inner);
+                return Err(e);
+            }
+        };
+
+        let mut inner = self.inner.lock().await;
+        let now = Utc::now();
+        let (epoch, traits) = {
+            let w = inner.workers.get_mut(&worker_id).unwrap();
+            if w.last_session_id.as_deref() != Some(session_id.as_str()) {
+                w.epoch += 1;
+                w.last_session_id = Some(session_id.clone());
+            }
+            w.active_session_id = Some(session_id.clone());
+            w.status = WorkerStatus::OnlineBusy;
+            (w.epoch, w.traits.clone())
+        };
+
+        inner.sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                session_id: session_id.clone(),
+                worker_id: worker_id.clone(),
+                client_conn_id: Some(client_conn_id),
+                state: SessionState::Active,
+                workspace_dir: opened.workspace_dir.clone(),
+                cwd: opened.cwd.clone(),
+                active_tasks: 0,
+                daemon_only_tasks: false,
+                last_epoch: epoch,
+                idle_lock_ttl_s: params
+                    .idle_lock_ttl_s
+                    .unwrap_or(self.config.default_idle_lock_ttl_s),
+                purge_ttl_s: self.config.default_purge_ttl_s,
+                persist_on_disconnect: params.persist_on_disconnect,
+                max_detached_ttl_s: params.max_detached_ttl_s.unwrap_or(14_400),
+                created_at: now,
+                last_active_at: now,
+                disconnected_at: None,
+                suspended_at: None,
+                stopped_tasks_on_suspend: 0,
+                synced_repos: Vec::new(),
+            },
+        );
+
+        info!(session_id = %session_id, worker_id = %worker_id, epoch, "session started");
+        Ok(StartSessionResult {
+            session_id,
+            worker_id,
+            traits,
+            workspace_dir: opened.workspace_dir,
+            cwd: opened.cwd,
+            epoch,
+        })
+    }
+
+    /// Ensures session is ACTIVE (transparently reviving if SUSPENDED) and returns
+    /// `(worker_id, optional_session_notice)`.
+    pub async fn ensure_session_active(
+        &self,
+        session_id: &str,
+        client_conn_id: Uuid,
+        wait_timeout_ms: Option<u64>,
+    ) -> Result<(String, Option<String>), RpcError> {
+        let (state, worker_id) = {
+            let mut inner = self.inner.lock().await;
+            let Some(s) = inner.sessions.get_mut(session_id) else {
+                return Err(RpcError::new(
+                    ErrorCode::SessionNotFound,
+                    format!("session '{session_id}' not found"),
+                ));
+            };
+            match s.state {
+                SessionState::Purged => {
+                    return Err(RpcError::new(
+                        ErrorCode::SessionPurged,
+                        format!("session '{session_id}' has been purged"),
+                    ));
+                }
+                SessionState::Active => {
+                    s.last_active_at = Utc::now();
+                    s.client_conn_id = Some(client_conn_id);
+                    s.disconnected_at = None;
+                    return Ok((s.worker_id.clone(), None));
+                }
+                SessionState::Suspended => (s.state, s.worker_id.clone()),
+            }
+        };
+
+        debug_assert_eq!(state, SessionState::Suspended);
+        let wait_timeout = Duration::from_millis(
+            wait_timeout_ms.unwrap_or(self.config.default_wait_timeout_ms),
+        );
+
+        // Transparent revival: re-acquire lock on the pinned worker
+        let _ = self
+            .acquire_worker_lock(
+                WaitTarget::SpecificWorker(worker_id.clone()),
+                Some(session_id.to_string()),
+                wait_timeout,
+                None,
+            )
+            .await?;
+
+        let mut inner = self.inner.lock().await;
+        let now = Utc::now();
+        let (new_epoch, prev_worker_epoch, other_sessions_ran) = {
+            let w = inner.workers.get_mut(&worker_id).unwrap();
+            let prev = w.epoch;
+            let other = w.last_session_id.as_deref() != Some(session_id);
+            if other {
+                w.epoch += 1;
+                w.last_session_id = Some(session_id.to_string());
+            }
+            w.active_session_id = Some(session_id.to_string());
+            w.status = WorkerStatus::OnlineBusy;
+            (w.epoch, prev, other)
+        };
+
+        let s = inner.sessions.get_mut(session_id).unwrap();
+        let epoch_delta = prev_worker_epoch.saturating_sub(s.last_epoch);
+        let stopped_tasks = s.stopped_tasks_on_suspend;
+        s.state = SessionState::Active;
+        s.client_conn_id = Some(client_conn_id);
+        s.disconnected_at = None;
+        s.suspended_at = None;
+        s.last_active_at = now;
+        s.last_epoch = new_epoch;
+        s.stopped_tasks_on_suspend = 0;
+
+        let mut notices = Vec::new();
+        if other_sessions_ran || epoch_delta > 0 {
+            notices.push(format!(
+                "Session resumed after suspension; {} other session(s) ran on worker '{}' in the meantime (isolated files untouched; hardware/OS state may have changed).",
+                epoch_delta.max(1),
+                worker_id
+            ));
+        }
+        if stopped_tasks > 0 {
+            notices.push(format!(
+                "{stopped_tasks} background task(s) were stopped when the session suspended."
+            ));
+        }
+        let notice = if notices.is_empty() {
+            None
+        } else {
+            Some(notices.join(" "))
+        };
+
+        info!(session_id = %session_id, worker_id = %worker_id, notice = ?notice, "session revived");
+        Ok((worker_id, notice))
+    }
+
+    pub async fn update_session_after_exec(
+        &self,
+        session_id: &str,
+        cwd: Option<String>,
+        active_tasks: Option<usize>,
+        synced_repo: Option<String>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        if let Some(s) = inner.sessions.get_mut(session_id) {
+            s.last_active_at = Utc::now();
+            if let Some(c) = cwd {
+                s.cwd = c;
+            }
+            if let Some(n) = active_tasks {
+                s.active_tasks = n;
+            }
+            if let Some(r) = synced_repo {
+                if !s.synced_repos.contains(&r) {
+                    s.synced_repos.push(r);
+                }
+            }
+        }
+    }
+
+    pub async fn suspend_session(&self, session_id: &str, reason: &str) -> Result<(), RpcError> {
+        let worker_id = {
+            let inner = self.inner.lock().await;
+            let Some(s) = inner.sessions.get(session_id) else {
+                return Err(RpcError::new(
+                    ErrorCode::SessionNotFound,
+                    format!("session '{session_id}' not found"),
+                ));
+            };
+            if s.state != SessionState::Active {
+                return Ok(());
+            }
+            s.worker_id.clone()
+        };
+
+        let stopped_tasks = match self
+            .call_worker(
+                &worker_id,
+                "worker.session_suspend",
+                serde_json::to_value(WorkerSessionIdParams {
+                    session_id: session_id.to_string(),
+                })
+                .unwrap(),
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(v) => serde_json::from_value::<WorkerSessionSuspendResult>(v)
+                .map(|r| r.stopped_tasks)
+                .unwrap_or(0),
+            Err(e) => {
+                warn!(session_id = %session_id, error = %e, "worker.session_suspend failed; releasing lock anyway");
+                0
+            }
+        };
+
+        let mut inner = self.inner.lock().await;
+        if let Some(s) = inner.sessions.get_mut(session_id) {
+            if s.state == SessionState::Active {
+                s.state = SessionState::Suspended;
+                s.suspended_at = Some(Utc::now());
+                s.active_tasks = 0;
+                s.stopped_tasks_on_suspend = stopped_tasks;
+            }
+        }
+        if let Some(w) = inner.workers.get_mut(&worker_id) {
+            if w.active_session_id.as_deref() == Some(session_id) {
+                w.active_session_id = None;
+                if w.status == WorkerStatus::OnlineBusy {
+                    w.status = WorkerStatus::OnlineIdle;
+                }
+            }
+        }
+        Self::dispatch_queue_locked(&mut inner);
+        info!(session_id = %session_id, worker_id = %worker_id, reason = %reason, stopped_tasks, "session suspended");
+        Ok(())
+    }
+
+    pub async fn purge_session(&self, session_id: &str) -> Result<EndSessionResult, RpcError> {
+        let worker_id = {
+            let inner = self.inner.lock().await;
+            let Some(s) = inner.sessions.get(session_id) else {
+                return Err(RpcError::new(
+                    ErrorCode::SessionNotFound,
+                    format!("session '{session_id}' not found"),
+                ));
+            };
+            if s.state == SessionState::Purged {
+                return Ok(EndSessionResult {
+                    session_id: session_id.to_string(),
+                    purged: true,
+                });
+            }
+            s.worker_id.clone()
+        };
+
+        if let Err(e) = self
+            .call_worker(
+                &worker_id,
+                "worker.session_purge",
+                serde_json::to_value(WorkerSessionIdParams {
+                    session_id: session_id.to_string(),
+                })
+                .unwrap(),
+                Duration::from_secs(20),
+            )
+            .await
+        {
+            warn!(session_id = %session_id, error = %e, "worker.session_purge failed; marking purged");
+        }
+
+        let mut inner = self.inner.lock().await;
+        if let Some(s) = inner.sessions.get_mut(session_id) {
+            s.state = SessionState::Purged;
+            s.active_tasks = 0;
+        }
+        if let Some(w) = inner.workers.get_mut(&worker_id) {
+            if w.active_session_id.as_deref() == Some(session_id) {
+                w.active_session_id = None;
+                if w.status == WorkerStatus::OnlineBusy {
+                    w.status = WorkerStatus::OnlineIdle;
+                }
+            }
+        }
+        Self::dispatch_queue_locked(&mut inner);
+        info!(session_id = %session_id, worker_id = %worker_id, "session purged");
+        Ok(EndSessionResult {
+            session_id: session_id.to_string(),
+            purged: true,
+        })
+    }
+
+    pub async fn session_status(&self, session_id: &str) -> Result<SessionSummary, RpcError> {
+        let inner = self.inner.lock().await;
+        let Some(s) = inner.sessions.get(session_id) else {
+            return Err(RpcError::new(
+                ErrorCode::SessionNotFound,
+                format!("session '{session_id}' not found"),
+            ));
+        };
+        let now = Utc::now();
+        Ok(SessionSummary {
+            session_id: s.session_id.clone(),
+            worker_id: s.worker_id.clone(),
+            state: s.state,
+            workspace_dir: s.workspace_dir.clone(),
+            cwd: s.cwd.clone(),
+            active_tasks: s.active_tasks,
+            idle_seconds: (now - s.last_active_at).num_seconds().max(0) as u64,
+            epoch: s.last_epoch,
+            created_at: s.created_at,
+            last_active_at: s.last_active_at,
+            synced_repos: s.synced_repos.clone(),
+        })
+    }
+
+    pub async fn hub_info(&self) -> HubInfo {
+        let inner = self.inner.lock().await;
+        let now = Utc::now();
+        let mut online_idle = 0;
+        let mut online_busy = 0;
+        let mut offline = 0;
+        let mut outdated = 0;
+        for w in inner.workers.values() {
+            match w.status {
+                WorkerStatus::OnlineIdle => online_idle += 1,
+                WorkerStatus::OnlineBusy => online_busy += 1,
+                WorkerStatus::Offline => offline += 1,
+            }
+            if w.status != WorkerStatus::Offline
+                && w.update_status == UpdateStatus::OutdatedCompatible
+            {
+                outdated += 1;
+            }
+        }
+        let mut active = 0;
+        let mut suspended = 0;
+        for s in inner.sessions.values() {
+            match s.state {
+                SessionState::Active => active += 1,
+                SessionState::Suspended => suspended += 1,
+                SessionState::Purged => {}
+            }
+        }
+        HubInfo {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            app_version: APP_VERSION.to_string(),
+            started_at: inner.started_at,
+            uptime_seconds: (now - inner.started_at).num_seconds().max(0) as u64,
+            workers_online_idle: online_idle,
+            workers_online_busy: online_busy,
+            workers_offline: offline,
+            workers_outdated: outdated,
+            sessions_active: active,
+            sessions_suspended: suspended,
+            sessions_queued: inner.wait_queue.len(),
+            recent_incompatible_peers: inner.recent_incompatible_peers.iter().cloned().collect(),
+        }
+    }
+
+    pub async fn list_workers(&self, params: ListWorkersParams) -> ListWorkersResult {
+        let inner = self.inner.lock().await;
+        let mut workers: Vec<WorkerInfo> = inner
+            .workers
+            .values()
+            .filter(|w| {
+                (params.include_offline || w.status != WorkerStatus::Offline)
+                    && w.traits.matches(&params.match_attrs, &params.tags)
+            })
+            .map(|w| {
+                let qd = inner
+                    .wait_queue
+                    .iter()
+                    .filter(|q| match &q.target {
+                        WaitTarget::SpecificWorker(id) => id == &w.worker_id,
+                        WaitTarget::TraitQuery { match_attrs, tags } => {
+                            w.traits.matches(match_attrs, tags)
+                        }
+                    })
+                    .count();
+                WorkerInfo {
+                    worker_id: w.worker_id.clone(),
+                    status: w.status,
+                    traits: w.traits.clone(),
+                    protocol_version: w.protocol_version.clone(),
+                    app_version: w.app_version.clone(),
+                    update_status: w.update_status,
+                    epoch: w.epoch,
+                    current_session_id: w.active_session_id.clone(),
+                    queue_depth: qd,
+                    last_heartbeat_at: w.last_heartbeat_at,
+                }
+            })
+            .collect();
+        workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        ListWorkersResult { workers }
+    }
+
+    pub async fn list_sessions(&self) -> Vec<SessionSummary> {
+        let inner = self.inner.lock().await;
+        let now = Utc::now();
+        let mut out: Vec<SessionSummary> = inner
+            .sessions
+            .values()
+            .filter(|s| s.state != SessionState::Purged)
+            .map(|s| SessionSummary {
+                session_id: s.session_id.clone(),
+                worker_id: s.worker_id.clone(),
+                state: s.state,
+                workspace_dir: s.workspace_dir.clone(),
+                cwd: s.cwd.clone(),
+                active_tasks: s.active_tasks,
+                idle_seconds: (now - s.last_active_at).num_seconds().max(0) as u64,
+                epoch: s.last_epoch,
+                created_at: s.created_at,
+                last_active_at: s.last_active_at,
+                synced_repos: s.synced_repos.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+        out
+    }
+
+    pub async fn reaper_tick(&self) {
+        let now = Utc::now();
+        let hb_timeout = chrono::Duration::milliseconds((self.config.heartbeat_interval_ms * 3) as i64);
+        let disconnect_grace = chrono::Duration::seconds(self.config.disconnect_grace_s as i64);
+
+        let mut to_suspend = Vec::new();
+        let mut to_purge = Vec::new();
+
+        {
+            let mut inner = self.inner.lock().await;
+            Self::prune_expired_waiters_locked(&mut inner);
+
+            // Check stale worker heartbeats
+            let mut timed_out_sessions = Vec::new();
+            for w in inner.workers.values_mut() {
+                if w.status != WorkerStatus::Offline && (now - w.last_heartbeat_at) > hb_timeout {
+                    warn!(worker_id = %w.worker_id, "worker heartbeat timed out; marking OFFLINE");
+                    w.status = WorkerStatus::Offline;
+                    w.ws_tx = None;
+                    if let Some(sid) = w.active_session_id.take() {
+                        timed_out_sessions.push(sid);
+                    }
+                }
+            }
+            for sid in timed_out_sessions {
+                if let Some(s) = inner.sessions.get_mut(&sid) {
+                    if s.state == SessionState::Active {
+                        s.state = SessionState::Suspended;
+                        s.suspended_at = Some(now);
+                        s.active_tasks = 0;
+                    }
+                }
+            }
+
+            // Check active sessions for idle suspension or disconnect grace expiry
+            for s in inner.sessions.values() {
+                match s.state {
+                    SessionState::Active => {
+                        if let Some(disc_at) = s.disconnected_at {
+                            let limit = if s.persist_on_disconnect {
+                                chrono::Duration::seconds(s.max_detached_ttl_s as i64)
+                            } else {
+                                disconnect_grace
+                            };
+                            if (now - disc_at) > limit {
+                                to_suspend.push((s.session_id.clone(), "client_disconnect_timeout"));
+                                continue;
+                            }
+                        }
+                        let idle_secs = (now - s.last_active_at).num_seconds().max(0) as u64;
+                        let finite_running = s.active_tasks > 0 && !s.daemon_only_tasks;
+                        if !finite_running && idle_secs >= s.idle_lock_ttl_s {
+                            to_suspend.push((s.session_id.clone(), "idle_lock_ttl"));
+                        }
+                    }
+                    SessionState::Suspended => {
+                        let inactive_secs = (now - s.last_active_at).num_seconds().max(0) as u64;
+                        if inactive_secs >= s.purge_ttl_s {
+                            to_purge.push(s.session_id.clone());
+                        }
+                    }
+                    SessionState::Purged => {}
+                }
+            }
+        }
+
+        for (sid, reason) in to_suspend {
+            let _ = self.suspend_session(&sid, reason).await;
+        }
+        for sid in to_purge {
+            let _ = self.purge_session(&sid).await;
+        }
+    }
+}
