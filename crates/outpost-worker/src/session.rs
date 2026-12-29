@@ -7,11 +7,11 @@ use outpost_protocol::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -19,6 +19,19 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 const MAX_INLINE_OUTPUT_BYTES: usize = 32 * 1024;
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
+
+pub enum BinItem {
+    Frame(Message),
+    Flush(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+pub struct WorkerWsTx {
+    pub ctl: mpsc::Sender<Message>,
+    pub bin: mpsc::Sender<BinItem>,
+}
 
 pub struct TaskHandle {
     pub task_id: String,
@@ -73,9 +86,10 @@ pub enum IncomingStreamKind {
 
 pub struct IncomingStream {
     pub temp_path: PathBuf,
-    pub file: File,
+    pub file: BufWriter<File>,
     pub hasher: Sha256,
     pub bytes: u64,
+    pub last_activity: Instant,
     pub finished: bool,
     pub aborted: bool,
     pub eof_notify: Option<oneshot::Sender<Result<(u64, String), RpcError>>>,
@@ -86,7 +100,7 @@ pub struct WorkerRuntime {
     pub config: WorkerConfig,
     pub sessions: Mutex<HashMap<String, Arc<Mutex<WorkerSession>>>>,
     pub incoming_streams: Mutex<HashMap<Uuid, IncomingStream>>,
-    pub ws_tx: Mutex<Option<mpsc::Sender<Message>>>,
+    pub ws_tx: Mutex<Option<WorkerWsTx>>,
 }
 
 impl WorkerRuntime {
@@ -99,7 +113,7 @@ impl WorkerRuntime {
         })
     }
 
-    pub async fn set_ws_tx(&self, tx: Option<mpsc::Sender<Message>>) {
+    pub async fn set_ws_tx(&self, tx: Option<WorkerWsTx>) {
         *self.ws_tx.lock().await = tx;
     }
 
@@ -108,21 +122,38 @@ impl WorkerRuntime {
         if let Some(tx) = tx {
             let msg = WireMessage::evt(event, data);
             if let Ok(txt) = serde_json::to_string(&msg) {
-                let _ = tx.send(Message::Text(txt.into())).await;
+                let _ = tx.ctl.send(Message::Text(txt.into())).await;
             }
         }
     }
 
-    async fn send_binary(&self, frame: &BinaryFrame) -> Result<(), RpcError> {
+    async fn send_binary_raw(&self, encoded: Vec<u8>) -> Result<(), RpcError> {
         let tx = self
             .ws_tx
             .lock()
             .await
             .clone()
             .ok_or_else(|| RpcError::new(ErrorCode::WorkerOffline, "worker ws disconnected"))?;
-        tx.send(Message::Binary(frame.encode().into()))
+        tx.bin
+            .send(BinItem::Frame(Message::Binary(encoded.into())))
             .await
             .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))
+    }
+
+    async fn flush_binary(&self) -> Result<(), RpcError> {
+        let tx = self
+            .ws_tx
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| RpcError::new(ErrorCode::WorkerOffline, "worker ws disconnected"))?;
+        let (otx, orx) = oneshot::channel();
+        tx.bin
+            .send(BinItem::Flush(otx))
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
+        let _ = orx.await;
+        Ok(())
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Arc<Mutex<WorkerSession>>, RpcError> {
@@ -136,14 +167,15 @@ impl WorkerRuntime {
     }
 
     pub async fn handle_incoming_binary(&self, raw: &[u8]) {
-        let Ok(frame) = BinaryFrame::decode(raw) else {
+        let Ok((stream_id, _seq, flags, payload)) = BinaryFrame::decode_ref(raw) else {
             return;
         };
         let mut streams = self.incoming_streams.lock().await;
-        let Some(stream) = streams.get_mut(&frame.stream_id) else {
+        let Some(stream) = streams.get_mut(&stream_id) else {
             return;
         };
-        if (frame.flags & BINARY_FLAG_ABORT) != 0 {
+        stream.last_activity = Instant::now();
+        if (flags & BINARY_FLAG_ABORT) != 0 {
             stream.aborted = true;
             stream.finished = true;
             if let Some(tx) = stream.eof_notify.take() {
@@ -154,19 +186,24 @@ impl WorkerRuntime {
             }
             return;
         }
-        if !frame.payload.is_empty() {
-            if stream.bytes + frame.payload.len() as u64 > self.config.max_transfer_bytes {
+        if !payload.is_empty() {
+            if self.config.max_transfer_bytes > 0
+                && stream.bytes + payload.len() as u64 > self.config.max_transfer_bytes
+            {
                 stream.aborted = true;
                 stream.finished = true;
                 if let Some(tx) = stream.eof_notify.take() {
                     let _ = tx.send(Err(RpcError::new(
                         ErrorCode::TransferError,
-                        "transfer exceeded max_transfer_bytes",
+                        format!(
+                            "transfer exceeded max_transfer_bytes ({} bytes)",
+                            self.config.max_transfer_bytes
+                        ),
                     )));
                 }
                 return;
             }
-            if let Err(e) = stream.file.write_all(&frame.payload) {
+            if let Err(e) = stream.file.write_all(payload) {
                 stream.aborted = true;
                 stream.finished = true;
                 if let Some(tx) = stream.eof_notify.take() {
@@ -174,11 +211,18 @@ impl WorkerRuntime {
                 }
                 return;
             }
-            stream.hasher.update(&frame.payload);
-            stream.bytes += frame.payload.len() as u64;
+            stream.hasher.update(payload);
+            stream.bytes += payload.len() as u64;
         }
-        if (frame.flags & BINARY_FLAG_EOF) != 0 {
-            let _ = stream.file.flush();
+        if (flags & BINARY_FLAG_EOF) != 0 {
+            if let Err(e) = stream.file.flush() {
+                stream.aborted = true;
+                stream.finished = true;
+                if let Some(tx) = stream.eof_notify.take() {
+                    let _ = tx.send(Err(RpcError::new(ErrorCode::TransferError, e.to_string())));
+                }
+                return;
+            }
             stream.finished = true;
             let digest = hex::encode(stream.hasher.clone().finalize());
             if let Some(tx) = stream.eof_notify.take() {
@@ -678,9 +722,10 @@ impl WorkerRuntime {
             stream_id,
             IncomingStream {
                 temp_path: tmp_path,
-                file,
+                file: BufWriter::with_capacity(FILE_IO_BUF_SIZE, file),
                 hasher: Sha256::new(),
                 bytes: 0,
+                last_activity: Instant::now(),
                 finished: false,
                 aborted: false,
                 eof_notify: None,
@@ -699,7 +744,7 @@ impl WorkerRuntime {
     }
 
     async fn wait_for_incoming_stream(&self, stream_id: Uuid) -> Result<(IncomingStream, u64, String), RpcError> {
-        let rx_opt = {
+        let mut rx_opt = {
             let mut streams = self.incoming_streams.lock().await;
             let Some(st) = streams.get_mut(&stream_id) else {
                 return Err(RpcError::new(
@@ -716,23 +761,44 @@ impl WorkerRuntime {
             }
         };
 
-        if let Some(rx) = rx_opt {
-            match tokio::time::timeout(Duration::from_secs(120), rx).await {
-                Ok(Ok(Ok(_))) => {}
-                Ok(Ok(Err(e))) => {
-                    if let Some(st) = self.incoming_streams.lock().await.remove(&stream_id) {
-                        let _ = fs::remove_file(&st.temp_path);
+        // Stall-based timeout: allow arbitrarily large transfers as long as chunks keep arriving.
+        if let Some(ref mut rx) = rx_opt {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), &mut *rx).await {
+                    Ok(Ok(Ok(_))) => break,
+                    Ok(Ok(Err(e))) => {
+                        if let Some(st) = self.incoming_streams.lock().await.remove(&stream_id) {
+                            let _ = fs::remove_file(&st.temp_path);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-                _ => {
-                    if let Some(st) = self.incoming_streams.lock().await.remove(&stream_id) {
-                        let _ = fs::remove_file(&st.temp_path);
+                    Ok(Err(_)) => {
+                        if let Some(st) = self.incoming_streams.lock().await.remove(&stream_id) {
+                            let _ = fs::remove_file(&st.temp_path);
+                        }
+                        return Err(RpcError::new(
+                            ErrorCode::TransferError,
+                            "binary stream channel closed unexpectedly",
+                        ));
                     }
-                    return Err(RpcError::new(
-                        ErrorCode::Timeout,
-                        "timed out waiting for binary stream EOF",
-                    ));
+                    Err(_) => {
+                        let stalled = {
+                            let streams = self.incoming_streams.lock().await;
+                            streams
+                                .get(&stream_id)
+                                .map(|st| st.last_activity.elapsed() > STREAM_STALL_TIMEOUT)
+                                .unwrap_or(true)
+                        };
+                        if stalled {
+                            if let Some(st) = self.incoming_streams.lock().await.remove(&stream_id) {
+                                let _ = fs::remove_file(&st.temp_path);
+                            }
+                            return Err(RpcError::new(
+                                ErrorCode::Timeout,
+                                "binary upload stalled (no chunks received for 60s)",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -799,12 +865,13 @@ impl WorkerRuntime {
         let sess_arc = self.get_session(&params.session_id).await?;
         let cwd = sess_arc.lock().await.cwd.clone();
         let target = fs_tools::resolve_path(&cwd, &params.remote_path, &self.config.allowed_roots)?;
-        let mut f = File::open(&target).map_err(|e| {
+        let f = File::open(&target).map_err(|e| {
             RpcError::new(
                 ErrorCode::InvalidParams,
                 format!("failed to open '{}': {e}", target.display()),
             )
         })?;
+        let mut reader = BufReader::with_capacity(FILE_IO_BUF_SIZE, f);
 
         let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
         let mut seq = 0u64;
@@ -812,41 +879,34 @@ impl WorkerRuntime {
         let mut hasher = Sha256::new();
 
         loop {
-            let n = f
+            let n = reader
                 .read(&mut buf)
                 .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
             if n == 0 {
-                let eof = BinaryFrame {
-                    stream_id: params.stream_id,
-                    seq,
-                    flags: BINARY_FLAG_EOF,
-                    payload: Vec::new(),
-                };
-                self.send_binary(&eof).await?;
+                let eof = BinaryFrame::encode_slice(params.stream_id, seq, BINARY_FLAG_EOF, &[]);
+                self.send_binary_raw(eof).await?;
+                self.flush_binary().await?;
                 break;
             }
-            if total + n as u64 > self.config.max_transfer_bytes {
-                let abort = BinaryFrame {
-                    stream_id: params.stream_id,
-                    seq,
-                    flags: BINARY_FLAG_ABORT,
-                    payload: Vec::new(),
-                };
-                let _ = self.send_binary(&abort).await;
+            if self.config.max_transfer_bytes > 0
+                && total + n as u64 > self.config.max_transfer_bytes
+            {
+                let abort =
+                    BinaryFrame::encode_slice(params.stream_id, seq, BINARY_FLAG_ABORT, &[]);
+                let _ = self.send_binary_raw(abort).await;
                 return Err(RpcError::new(
                     ErrorCode::TransferError,
-                    "file exceeds max_transfer_bytes",
+                    format!(
+                        "file exceeds max_transfer_bytes ({} bytes)",
+                        self.config.max_transfer_bytes
+                    ),
                 ));
             }
             hasher.update(&buf[..n]);
             total += n as u64;
-            let frame = BinaryFrame {
-                stream_id: params.stream_id,
-                seq,
-                flags: BINARY_FLAG_DATA,
-                payload: buf[..n].to_vec(),
-            };
-            self.send_binary(&frame).await?;
+            let encoded =
+                BinaryFrame::encode_slice(params.stream_id, seq, BINARY_FLAG_DATA, &buf[..n]);
+            self.send_binary_raw(encoded).await?;
             seq += 1;
         }
 
@@ -910,9 +970,10 @@ impl WorkerRuntime {
             stream_id,
             IncomingStream {
                 temp_path: tmp_path,
-                file,
+                file: BufWriter::with_capacity(FILE_IO_BUF_SIZE, file),
                 hasher: Sha256::new(),
                 bytes: 0,
+                last_activity: Instant::now(),
                 finished: false,
                 aborted: false,
                 eof_notify: None,
@@ -1038,22 +1099,14 @@ impl WorkerRuntime {
 
         let mut seq = 0u64;
         for chunk in patch_bytes.chunks(DEFAULT_CHUNK_SIZE) {
-            let frame = BinaryFrame {
-                stream_id: params.stream_id,
-                seq,
-                flags: BINARY_FLAG_DATA,
-                payload: chunk.to_vec(),
-            };
-            self.send_binary(&frame).await?;
+            let encoded =
+                BinaryFrame::encode_slice(params.stream_id, seq, BINARY_FLAG_DATA, chunk);
+            self.send_binary_raw(encoded).await?;
             seq += 1;
         }
-        let eof = BinaryFrame {
-            stream_id: params.stream_id,
-            seq,
-            flags: BINARY_FLAG_EOF,
-            payload: Vec::new(),
-        };
-        self.send_binary(&eof).await?;
+        let eof = BinaryFrame::encode_slice(params.stream_id, seq, BINARY_FLAG_EOF, &[]);
+        self.send_binary_raw(eof).await?;
+        self.flush_binary().await?;
 
         Ok(GitSyncPullResult {
             bytes_transferred: total,

@@ -1,5 +1,5 @@
 use crate::http::check_bearer_token;
-use crate::state::HubState;
+use crate::state::{HubState, WsTx};
 use axum::{
     extract::{
         State,
@@ -156,11 +156,45 @@ async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expecte
 
     let conn_id = Uuid::new_v4();
     let (mut ws_sink, mut ws_stream) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Message>(256);
+    let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(256);
+    let (bin_tx, mut bin_rx) = mpsc::channel::<Message>(32);
+    let tx = WsTx {
+        ctl: ctl_tx,
+        bin: bin_tx,
+    };
 
+    // Priority writer: control/heartbeat frames preempt bulk binary data, and queued
+    // frames are pipelined with feed() + single flush() for high throughput.
     let writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if ws_sink.send(m).await.is_err() {
+        loop {
+            let first = tokio::select! {
+                biased;
+                m = ctl_rx.recv() => m,
+                m = bin_rx.recv() => m,
+            };
+            let Some(msg) = first else {
+                break;
+            };
+            if ws_sink.feed(msg).await.is_err() {
+                break;
+            }
+            let mut batched = 1usize;
+            while batched < 16 {
+                if let Ok(m) = ctl_rx.try_recv() {
+                    if ws_sink.feed(m).await.is_err() {
+                        return;
+                    }
+                    batched += 1;
+                } else if let Ok(m) = bin_rx.try_recv() {
+                    if ws_sink.feed(m).await.is_err() {
+                        return;
+                    }
+                    batched += 1;
+                } else {
+                    break;
+                }
+            }
+            if ws_sink.flush().await.is_err() {
                 break;
             }
         }
@@ -218,7 +252,7 @@ async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expecte
                                         ),
                                     );
                                     let _ = tx
-                                        .send(Message::Text(
+                                        .send_ctl(Message::Text(
                                             serde_json::to_string(&resp).unwrap().into(),
                                         ))
                                         .await;
@@ -227,10 +261,10 @@ async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expecte
                         }
                     }
                     Message::Binary(bin) => {
-                        state.relay_binary_frame(conn_id, bin.to_vec()).await;
+                        state.relay_binary_frame(conn_id, bin).await;
                     }
                     Message::Ping(p) => {
-                        let _ = tx.send(Message::Pong(p)).await;
+                        let _ = tx.send_ctl(Message::Pong(p)).await;
                         state.record_worker_heartbeat(&worker_id, conn_id).await;
                     }
                     Message::Close(_) => break,
@@ -277,7 +311,7 @@ async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expecte
                                     Err(err) => WireMessage::err(id, err),
                                 };
                                 let _ = tx_clone
-                                    .send(Message::Text(
+                                    .send_ctl(Message::Text(
                                         serde_json::to_string(&response).unwrap().into(),
                                     ))
                                     .await;
@@ -285,10 +319,10 @@ async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expecte
                         }
                     }
                     Message::Binary(bin) => {
-                        state.relay_binary_frame(conn_id, bin.to_vec()).await;
+                        state.relay_binary_frame(conn_id, bin).await;
                     }
                     Message::Ping(p) => {
-                        let _ = tx.send(Message::Pong(p)).await;
+                        let _ = tx.send_ctl(Message::Pong(p)).await;
                     }
                     Message::Close(_) => break,
                     _ => {}
@@ -314,7 +348,7 @@ fn attach_session_notice(val: &mut Value, notice: Option<String>) {
 async fn handle_client_rpc(
     state: &Arc<HubState>,
     client_conn_id: Uuid,
-    client_tx: &mpsc::Sender<Message>,
+    client_tx: &WsTx,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -406,7 +440,7 @@ async fn handle_client_rpc(
                     };
                     if let Some(wtx) = worker_tx {
                         state
-                            .register_stream_route(stream_id, client_conn_id, wtx)
+                            .register_stream_route(stream_id, client_conn_id, session_id.clone(), wtx)
                             .await;
                     }
                 }
@@ -429,7 +463,7 @@ async fn handle_client_rpc(
                 .await?;
             let worker_method = method.replacen("session.", "worker.", 1);
             let res = state
-                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(120))
+                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(3600))
                 .await;
             if let Some(sid) = stream_id {
                 state.remove_stream_route(&sid).await;
@@ -468,11 +502,11 @@ async fn handle_client_rpc(
                     .ok_or_else(|| RpcError::new(ErrorCode::WorkerOffline, "worker offline"))?
             };
             state
-                .register_stream_route(stream_id, worker_conn_id, client_tx.clone())
+                .register_stream_route(stream_id, worker_conn_id, session_id.clone(), client_tx.clone())
                 .await;
             let worker_method = method.replacen("session.", "worker.", 1);
             let res = state
-                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(120))
+                .call_worker(&worker_id, &worker_method, params, Duration::from_secs(3600))
                 .await;
             state.remove_stream_route(&stream_id).await;
             let mut val = res?;

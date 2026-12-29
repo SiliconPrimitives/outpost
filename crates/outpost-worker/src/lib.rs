@@ -9,12 +9,12 @@ use config::WorkerConfig;
 use futures_util::{SinkExt, StreamExt};
 use outpost_protocol::*;
 use serde_json::Value;
-use session::WorkerRuntime;
+use session::{BinItem, WorkerRuntime, WorkerWsTx};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 use tracing::{error, info, warn};
@@ -54,7 +54,7 @@ pub async fn run_worker_once(runtime: Arc<WorkerRuntime>) -> Result<()> {
         );
     }
 
-    let (ws_stream, _) = connect_async(req).await?;
+    let (ws_stream, _) = connect_async_with_config(req, None, true).await?;
     let (mut ws_sink, mut ws_rx) = ws_stream.split();
 
     // Auto-detect traits and merge static overrides
@@ -99,19 +99,72 @@ pub async fn run_worker_once(runtime: Arc<WorkerRuntime>) -> Result<()> {
         );
     }
 
-    let (tx, mut rx) = mpsc::channel::<Message>(256);
-    runtime.set_ws_tx(Some(tx.clone())).await;
+    let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(256);
+    let (bin_tx, mut bin_rx) = mpsc::channel::<BinItem>(32);
+    let ws_tx = WorkerWsTx {
+        ctl: ctl_tx.clone(),
+        bin: bin_tx,
+    };
+    runtime.set_ws_tx(Some(ws_tx)).await;
 
     let writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if ws_sink.send(m).await.is_err() {
+        let mut pending_flushes = Vec::new();
+        loop {
+            let mut need_flush = false;
+            tokio::select! {
+                biased;
+                m = ctl_rx.recv() => {
+                    let Some(msg) = m else { break };
+                    if ws_sink.feed(msg).await.is_err() { break; }
+                }
+                b = bin_rx.recv() => {
+                    let Some(item) = b else { break };
+                    match item {
+                        BinItem::Frame(msg) => {
+                            if ws_sink.feed(msg).await.is_err() { break; }
+                        }
+                        BinItem::Flush(done) => {
+                            pending_flushes.push(done);
+                            need_flush = true;
+                        }
+                    }
+                }
+            }
+            let mut batched = 1usize;
+            while batched < 16 && !need_flush {
+                if let Ok(m) = ctl_rx.try_recv() {
+                    if ws_sink.feed(m).await.is_err() {
+                        return;
+                    }
+                    batched += 1;
+                } else if let Ok(item) = bin_rx.try_recv() {
+                    match item {
+                        BinItem::Frame(m) => {
+                            if ws_sink.feed(m).await.is_err() {
+                                return;
+                            }
+                            batched += 1;
+                        }
+                        BinItem::Flush(done) => {
+                            pending_flushes.push(done);
+                            need_flush = true;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            if ws_sink.flush().await.is_err() {
                 break;
+            }
+            for done in pending_flushes.drain(..) {
+                let _ = done.send(());
             }
         }
     });
 
     let hb_ms = ack.heartbeat_interval_ms.max(2_000);
-    let hb_tx = tx.clone();
+    let hb_tx = ctl_tx.clone();
     let hb_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(hb_ms));
         loop {
@@ -141,7 +194,7 @@ pub async fn run_worker_once(runtime: Arc<WorkerRuntime>) -> Result<()> {
                     serde_json::from_str::<WireMessage>(&text)
                 {
                     let rt = runtime.clone();
-                    let tx_c = tx.clone();
+                    let tx_c = ctl_tx.clone();
                     tokio::spawn(async move {
                         let resp = match dispatch_worker_rpc(&rt, &method, params).await {
                             Ok(val) => WireMessage::ok(id, val),
@@ -157,7 +210,7 @@ pub async fn run_worker_once(runtime: Arc<WorkerRuntime>) -> Result<()> {
                 runtime.handle_incoming_binary(&bin).await;
             }
             Message::Ping(p) => {
-                let _ = tx.send(Message::Pong(p)).await;
+                let _ = ctl_tx.send(Message::Pong(p)).await;
             }
             Message::Close(_) => break,
             _ => {}

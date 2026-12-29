@@ -42,8 +42,9 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
+/// Default max transfer size: 0 means unlimited (supports multi-GiB LLM models).
 fn default_max_transfer_bytes() -> u64 {
-    512 * 1024 * 1024 // 512 MiB
+    0
 }
 
 impl Default for WorkerConfig {

@@ -210,7 +210,7 @@ pub async fn git_sync_push(
                 expected_sha256: sha256,
             })
             .unwrap(),
-            Duration::from_secs(120),
+            Duration::from_secs(3600),
         )
         .await?;
     serde_json::from_value(commit_val)
@@ -243,7 +243,7 @@ pub async fn git_sync_pull(
                 repo_name: repo_name.to_string(),
             })
             .unwrap(),
-            Duration::from_secs(120),
+            Duration::from_secs(3600),
         )
         .await;
 

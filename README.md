@@ -142,7 +142,7 @@ outpost worker --config examples/worker.toml
 | `hub_url` | `--hub` / `OUTPOST_HUB_WS_URL` | `"ws://127.0.0.1:8443/ws/worker"` | Hub WebSocket URL (`ws://` or `wss://`). |
 | `token` | `--token` / `OUTPOST_WORKER_TOKEN` | *(none)* | Bearer token matching Hub's `worker_token`. |
 | `data_dir` | `--data-dir` | `~/.outpost-worker` | Directory for bare repo caches, session workspaces, and command logs. |
-| `max_transfer_bytes` | *(TOML only)* | `536870912` (512 MiB) | Max size for a single uploaded/downloaded file or Git bundle. |
+| `max_transfer_bytes` | *(TOML only)* | `0` (unlimited) | Optional max size in bytes for a single uploaded/downloaded file or Git bundle (`0` = unlimited). |
 | `[default_env]` | *(TOML only)* | `{}` | Environment variables injected into every new session (e.g. `RUSTC_WRAPPER = "sccache"`). |
 | `allowed_roots` | *(TOML only)* | `[]` (unrestricted) | Optional list of directory prefixes restricting file tools on shared/sensitive hosts. |
 | `[traits.attributes]` | `--attr key=val` (repeatable) | *(auto-detected)* | Key-value attributes merged on top of auto-detected CPU/GPU traits. |

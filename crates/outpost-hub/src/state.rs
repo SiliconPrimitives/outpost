@@ -6,11 +6,25 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-pub type WsTx = mpsc::Sender<Message>;
+#[derive(Clone)]
+pub struct WsTx {
+    pub ctl: mpsc::Sender<Message>,
+    pub bin: mpsc::Sender<Message>,
+}
+
+impl WsTx {
+    pub async fn send_ctl(&self, msg: Message) -> Result<(), mpsc::error::SendError<Message>> {
+        self.ctl.send(msg).await
+    }
+
+    pub async fn send_bin(&self, msg: Message) -> Result<(), mpsc::error::SendError<Message>> {
+        self.bin.send(msg).await
+    }
+}
 
 pub struct WorkerEntry {
     pub worker_id: String,
@@ -44,6 +58,7 @@ pub struct SessionEntry {
     pub workspace_dir: String,
     pub cwd: String,
     pub active_tasks: usize,
+    pub active_transfers: usize,
     pub daemon_only_tasks: bool,
     pub last_epoch: u64,
     pub idle_lock_ttl_s: u64,
@@ -78,6 +93,7 @@ pub struct QueueWaiter {
 
 pub struct StreamRoute {
     pub sender_conn_id: Uuid,
+    pub session_id: String,
     pub target_tx: WsTx,
 }
 
@@ -88,13 +104,13 @@ pub struct HubInner {
     pub sessions: HashMap<String, SessionEntry>,
     pub wait_queue: VecDeque<QueueWaiter>,
     pub pending_worker_rpcs: HashMap<Uuid, oneshot::Sender<WireMessage>>,
-    pub stream_routes: HashMap<Uuid, StreamRoute>,
     pub recent_incompatible_peers: VecDeque<IncompatiblePeerRecord>,
 }
 
 pub struct HubState {
     pub config: HubConfig,
     pub inner: Mutex<HubInner>,
+    pub stream_routes: RwLock<HashMap<Uuid, StreamRoute>>,
 }
 
 impl HubState {
@@ -108,9 +124,9 @@ impl HubState {
                 sessions: HashMap::new(),
                 wait_queue: VecDeque::new(),
                 pending_worker_rpcs: HashMap::new(),
-                stream_routes: HashMap::new(),
                 recent_incompatible_peers: VecDeque::new(),
             }),
+            stream_routes: RwLock::new(HashMap::new()),
         })
     }
 
@@ -181,12 +197,14 @@ impl HubState {
                             s.state = SessionState::Suspended;
                             s.suspended_at = Some(Utc::now());
                             s.active_tasks = 0;
+                            s.active_transfers = 0;
                         }
                     }
                 }
             }
         }
-        inner.stream_routes.retain(|_, r| r.sender_conn_id != conn_id);
+        drop(inner);
+        self.cleanup_streams_for_conn(conn_id).await;
     }
 
     pub async fn record_worker_heartbeat(&self, worker_id: &str, conn_id: Uuid) {
@@ -222,13 +240,39 @@ impl HubState {
     }
 
     pub async fn unregister_client(&self, conn_id: Uuid) {
-        let mut inner = self.inner.lock().await;
-        inner.clients.remove(&conn_id);
-        inner.stream_routes.retain(|_, r| r.sender_conn_id != conn_id);
-        let now = Utc::now();
-        for s in inner.sessions.values_mut() {
-            if s.client_conn_id == Some(conn_id) && s.state == SessionState::Active {
-                s.disconnected_at = Some(now);
+        {
+            let mut inner = self.inner.lock().await;
+            inner.clients.remove(&conn_id);
+            let now = Utc::now();
+            for s in inner.sessions.values_mut() {
+                if s.client_conn_id == Some(conn_id) && s.state == SessionState::Active {
+                    s.disconnected_at = Some(now);
+                }
+            }
+        }
+        self.cleanup_streams_for_conn(conn_id).await;
+    }
+
+    async fn cleanup_streams_for_conn(&self, conn_id: Uuid) {
+        let removed_sessions: Vec<String> = {
+            let mut routes = self.stream_routes.write().await;
+            let mut sids = Vec::new();
+            routes.retain(|_, r| {
+                if r.sender_conn_id == conn_id {
+                    sids.push(r.session_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            sids
+        };
+        if !removed_sessions.is_empty() {
+            let mut inner = self.inner.lock().await;
+            for sid in removed_sessions {
+                if let Some(s) = inner.sessions.get_mut(&sid) {
+                    s.active_transfers = s.active_transfers.saturating_sub(1);
+                }
             }
         }
     }
@@ -245,36 +289,58 @@ impl HubState {
         }
     }
 
-    pub async fn register_stream_route(&self, stream_id: Uuid, sender_conn_id: Uuid, target_tx: WsTx) {
-        let mut inner = self.inner.lock().await;
-        inner.stream_routes.insert(
+    pub async fn register_stream_route(
+        &self,
+        stream_id: Uuid,
+        sender_conn_id: Uuid,
+        session_id: String,
+        target_tx: WsTx,
+    ) {
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(s) = inner.sessions.get_mut(&session_id) {
+                s.active_transfers += 1;
+                s.last_active_at = Utc::now();
+            }
+        }
+        let mut routes = self.stream_routes.write().await;
+        routes.insert(
             stream_id,
             StreamRoute {
                 sender_conn_id,
+                session_id,
                 target_tx,
             },
         );
     }
 
     pub async fn remove_stream_route(&self, stream_id: &Uuid) {
-        let mut inner = self.inner.lock().await;
-        inner.stream_routes.remove(stream_id);
+        let removed = {
+            let mut routes = self.stream_routes.write().await;
+            routes.remove(stream_id)
+        };
+        if let Some(r) = removed {
+            let mut inner = self.inner.lock().await;
+            if let Some(s) = inner.sessions.get_mut(&r.session_id) {
+                s.active_transfers = s.active_transfers.saturating_sub(1);
+                s.last_active_at = Utc::now();
+            }
+        }
     }
 
-    pub async fn relay_binary_frame(&self, sender_conn_id: Uuid, raw: Vec<u8>) {
+    pub async fn relay_binary_frame(&self, sender_conn_id: Uuid, raw: axum::body::Bytes) {
         let Ok(stream_id) = BinaryFrame::peek_stream_id(&raw) else {
             return;
         };
         let target_tx = {
-            let inner = self.inner.lock().await;
-            inner
-                .stream_routes
+            let routes = self.stream_routes.read().await;
+            routes
                 .get(&stream_id)
                 .filter(|r| r.sender_conn_id == sender_conn_id)
                 .map(|r| r.target_tx.clone())
         };
         if let Some(tx) = target_tx {
-            let _ = tx.send(Message::Binary(raw.into())).await;
+            let _ = tx.send_bin(Message::Binary(raw)).await;
         }
     }
 
@@ -314,7 +380,7 @@ impl HubState {
             (orx, tx)
         };
 
-        if ws_tx.send(Message::Text(text.into())).await.is_err() {
+        if ws_tx.send_ctl(Message::Text(text.into())).await.is_err() {
             let mut inner = self.inner.lock().await;
             inner.pending_worker_rpcs.remove(&req_id);
             return Err(RpcError::new(
@@ -655,6 +721,7 @@ impl HubState {
                 workspace_dir: opened.workspace_dir.clone(),
                 cwd: opened.cwd.clone(),
                 active_tasks: 0,
+                active_transfers: 0,
                 daemon_only_tasks: false,
                 last_epoch: epoch,
                 idle_lock_ttl_s: params
@@ -1097,7 +1164,7 @@ impl HubState {
                             }
                         }
                         let idle_secs = (now - s.last_active_at).num_seconds().max(0) as u64;
-                        let finite_running = s.active_tasks > 0 && !s.daemon_only_tasks;
+                        let finite_running = (s.active_tasks > 0 && !s.daemon_only_tasks) || s.active_transfers > 0;
                         if !finite_running && idle_secs >= s.idle_lock_ttl_s {
                             to_suspend.push((s.session_id.clone(), "idle_lock_ttl"));
                         }

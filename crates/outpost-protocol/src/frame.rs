@@ -173,7 +173,7 @@ pub const BINARY_FLAG_DATA: u8 = 0x01;
 pub const BINARY_FLAG_EOF: u8 = 0x02;
 pub const BINARY_FLAG_ABORT: u8 = 0x04;
 pub const BINARY_HEADER_LEN: usize = 16 + 8 + 1;
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BinaryFrameError {
@@ -193,27 +193,35 @@ pub struct BinaryFrame {
 
 impl BinaryFrame {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(BINARY_HEADER_LEN + self.payload.len());
-        out.extend_from_slice(self.stream_id.as_bytes());
-        out.extend_from_slice(&self.seq.to_be_bytes());
-        out.push(self.flags);
-        out.extend_from_slice(&self.payload);
+        Self::encode_slice(self.stream_id, self.seq, self.flags, &self.payload)
+    }
+
+    pub fn encode_slice(stream_id: Uuid, seq: u64, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(BINARY_HEADER_LEN + payload.len());
+        out.extend_from_slice(stream_id.as_bytes());
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.push(flags);
+        out.extend_from_slice(payload);
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, BinaryFrameError> {
+    pub fn decode_ref(bytes: &[u8]) -> Result<(Uuid, u64, u8, &[u8]), BinaryFrameError> {
         if bytes.len() < BINARY_HEADER_LEN {
             return Err(BinaryFrameError::TooShort(bytes.len()));
         }
         let stream_id = Uuid::from_slice(&bytes[0..16]).expect("16 bytes");
         let seq = u64::from_be_bytes(bytes[16..24].try_into().expect("8 bytes"));
         let flags = bytes[24];
-        let payload = bytes[25..].to_vec();
+        Ok((stream_id, seq, flags, &bytes[25..]))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, BinaryFrameError> {
+        let (stream_id, seq, flags, payload) = Self::decode_ref(bytes)?;
         Ok(Self {
             stream_id,
             seq,
             flags,
-            payload,
+            payload: payload.to_vec(),
         })
     }
 

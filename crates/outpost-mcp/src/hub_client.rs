@@ -6,30 +6,45 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
+
+enum ClientBinItem {
+    Frame(Message),
+    Flush(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+struct ClientWsTx {
+    ctl: mpsc::Sender<Message>,
+    bin: mpsc::Sender<ClientBinItem>,
+}
+
 struct DownloadReceiver {
     temp_path: PathBuf,
-    file: File,
+    file: BufWriter<File>,
     hasher: Sha256,
     bytes: u64,
+    last_activity: Instant,
     finished: bool,
     aborted: bool,
     eof_notify: Option<oneshot::Sender<Result<(u64, String), RpcError>>>,
 }
 
 struct ActiveConn {
-    ws_tx: mpsc::Sender<Message>,
+    ws_tx: ClientWsTx,
     reader_handle: tokio::task::JoinHandle<()>,
     writer_handle: tokio::task::JoinHandle<()>,
 }
@@ -60,7 +75,7 @@ impl HubClient {
             );
         }
 
-        let (ws_stream, _) = connect_async(req).await?;
+        let (ws_stream, _) = connect_async_with_config(req, None, true).await?;
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
 
         let hello = HandshakeMessage::Hello(Hello {
@@ -102,18 +117,71 @@ impl HubClient {
             );
         }
 
-        let (tx, mut rx) = mpsc::channel::<Message>(256);
+        let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(256);
+        let (bin_tx, mut bin_rx) = mpsc::channel::<ClientBinItem>(32);
+        let ws_tx = ClientWsTx {
+            ctl: ctl_tx.clone(),
+            bin: bin_tx,
+        };
         let writer_handle = tokio::spawn(async move {
-            while let Some(m) = rx.recv().await {
-                if ws_sink.send(m).await.is_err() {
+            let mut pending_flushes = Vec::new();
+            loop {
+                let mut need_flush = false;
+                tokio::select! {
+                    biased;
+                    m = ctl_rx.recv() => {
+                        let Some(msg) = m else { break };
+                        if ws_sink.feed(msg).await.is_err() { break; }
+                    }
+                    b = bin_rx.recv() => {
+                        let Some(item) = b else { break };
+                        match item {
+                            ClientBinItem::Frame(msg) => {
+                                if ws_sink.feed(msg).await.is_err() { break; }
+                            }
+                            ClientBinItem::Flush(done) => {
+                                pending_flushes.push(done);
+                                need_flush = true;
+                            }
+                        }
+                    }
+                }
+                let mut batched = 1usize;
+                while batched < 16 && !need_flush {
+                    if let Ok(m) = ctl_rx.try_recv() {
+                        if ws_sink.feed(m).await.is_err() {
+                            return;
+                        }
+                        batched += 1;
+                    } else if let Ok(item) = bin_rx.try_recv() {
+                        match item {
+                            ClientBinItem::Frame(m) => {
+                                if ws_sink.feed(m).await.is_err() {
+                                    return;
+                                }
+                                batched += 1;
+                            }
+                            ClientBinItem::Flush(done) => {
+                                pending_flushes.push(done);
+                                need_flush = true;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if ws_sink.flush().await.is_err() {
                     break;
+                }
+                for done in pending_flushes.drain(..) {
+                    let _ = done.send(());
                 }
             }
         });
 
         let pending = self.pending.clone();
         let downloads = self.downloads.clone();
-        let tx_pong = tx.clone();
+        let tx_pong = ctl_tx;
         let reader_handle = tokio::spawn(async move {
             while let Some(Ok(frame)) = ws_rx.next().await {
                 match frame {
@@ -148,7 +216,7 @@ impl HubClient {
             old.writer_handle.abort();
         }
         *guard = Some(ActiveConn {
-            ws_tx: tx,
+            ws_tx,
             reader_handle,
             writer_handle,
         });
@@ -156,11 +224,11 @@ impl HubClient {
         Ok(ack)
     }
 
-    async fn get_ws_tx(&self) -> Result<mpsc::Sender<Message>, RpcError> {
+    async fn get_ws_tx(&self) -> Result<ClientWsTx, RpcError> {
         {
             let guard = self.conn.lock().await;
             if let Some(ref c) = *guard {
-                if !c.ws_tx.is_closed() {
+                if !c.ws_tx.ctl.is_closed() {
                     return Ok(c.ws_tx.clone());
                 }
             }
@@ -189,7 +257,7 @@ impl HubClient {
         let (otx, orx) = oneshot::channel();
         self.pending.lock().await.insert(req_id, otx);
 
-        if tx.send(Message::Text(text.into())).await.is_err() {
+        if tx.ctl.send(Message::Text(text.into())).await.is_err() {
             self.pending.lock().await.remove(&req_id);
             return Err(RpcError::new(
                 ErrorCode::WorkerOffline,
@@ -231,12 +299,13 @@ impl HubClient {
         local_path: &Path,
     ) -> Result<(u64, String), RpcError> {
         let tx = self.get_ws_tx().await?;
-        let mut f = File::open(local_path).map_err(|e| {
+        let f = File::open(local_path).map_err(|e| {
             RpcError::new(
                 ErrorCode::InvalidParams,
                 format!("failed to open local file '{}': {e}", local_path.display()),
             )
         })?;
+        let mut reader = BufReader::with_capacity(FILE_IO_BUF_SIZE, f);
 
         let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
         let mut seq = 0u64;
@@ -244,30 +313,28 @@ impl HubClient {
         let mut hasher = Sha256::new();
 
         loop {
-            let n = f
+            let n = reader
                 .read(&mut buf)
                 .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
             if n == 0 {
-                let eof = BinaryFrame {
-                    stream_id,
-                    seq,
-                    flags: BINARY_FLAG_EOF,
-                    payload: Vec::new(),
-                };
-                tx.send(Message::Binary(eof.encode().into()))
+                let eof = BinaryFrame::encode_slice(stream_id, seq, BINARY_FLAG_EOF, &[]);
+                tx.bin
+                    .send(ClientBinItem::Frame(Message::Binary(eof.into())))
                     .await
                     .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
+                let (ftx, frx) = oneshot::channel();
+                tx.bin
+                    .send(ClientBinItem::Flush(ftx))
+                    .await
+                    .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
+                let _ = frx.await;
                 break;
             }
             hasher.update(&buf[..n]);
             total += n as u64;
-            let frame = BinaryFrame {
-                stream_id,
-                seq,
-                flags: BINARY_FLAG_DATA,
-                payload: buf[..n].to_vec(),
-            };
-            tx.send(Message::Binary(frame.encode().into()))
+            let encoded = BinaryFrame::encode_slice(stream_id, seq, BINARY_FLAG_DATA, &buf[..n]);
+            tx.bin
+                .send(ClientBinItem::Frame(Message::Binary(encoded.into())))
                 .await
                 .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
             seq += 1;
@@ -283,9 +350,10 @@ impl HubClient {
             stream_id,
             DownloadReceiver {
                 temp_path,
-                file,
+                file: BufWriter::with_capacity(FILE_IO_BUF_SIZE, file),
                 hasher: Sha256::new(),
                 bytes: 0,
+                last_activity: Instant::now(),
                 finished: false,
                 aborted: false,
                 eof_notify: None,
@@ -295,7 +363,7 @@ impl HubClient {
     }
 
     pub async fn wait_download(&self, stream_id: Uuid) -> Result<(PathBuf, u64, String), RpcError> {
-        let rx_opt = {
+        let mut rx_opt = {
             let mut map = self.downloads.lock().await;
             let Some(dl) = map.get_mut(&stream_id) else {
                 return Err(RpcError::new(
@@ -312,23 +380,42 @@ impl HubClient {
             }
         };
 
-        if let Some(rx) = rx_opt {
-            match tokio::time::timeout(Duration::from_secs(120), rx).await {
-                Ok(Ok(Ok(_))) => {}
-                Ok(Ok(Err(e))) => {
-                    if let Some(dl) = self.downloads.lock().await.remove(&stream_id) {
-                        let _ = std::fs::remove_file(&dl.temp_path);
+        if let Some(ref mut rx) = rx_opt {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), &mut *rx).await {
+                    Ok(Ok(Ok(_))) => break,
+                    Ok(Ok(Err(e))) => {
+                        if let Some(dl) = self.downloads.lock().await.remove(&stream_id) {
+                            let _ = std::fs::remove_file(&dl.temp_path);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-                _ => {
-                    if let Some(dl) = self.downloads.lock().await.remove(&stream_id) {
-                        let _ = std::fs::remove_file(&dl.temp_path);
+                    Ok(Err(_)) => {
+                        if let Some(dl) = self.downloads.lock().await.remove(&stream_id) {
+                            let _ = std::fs::remove_file(&dl.temp_path);
+                        }
+                        return Err(RpcError::new(
+                            ErrorCode::TransferError,
+                            "download stream channel closed unexpectedly",
+                        ));
                     }
-                    return Err(RpcError::new(
-                        ErrorCode::Timeout,
-                        "timed out waiting for download stream EOF",
-                    ));
+                    Err(_) => {
+                        let stalled = {
+                            let map = self.downloads.lock().await;
+                            map.get(&stream_id)
+                                .map(|dl| dl.last_activity.elapsed() > STREAM_STALL_TIMEOUT)
+                                .unwrap_or(true)
+                        };
+                        if stalled {
+                            if let Some(dl) = self.downloads.lock().await.remove(&stream_id) {
+                                let _ = std::fs::remove_file(&dl.temp_path);
+                            }
+                            return Err(RpcError::new(
+                                ErrorCode::Timeout,
+                                "download stalled (no chunks received for 60s)",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -407,7 +494,7 @@ impl HubClient {
                     expected_sha256: sha256,
                 })
                 .unwrap(),
-                Duration::from_secs(120),
+                Duration::from_secs(3600),
             )
             .await?;
         serde_json::from_value(commit_val)
@@ -455,7 +542,7 @@ impl HubClient {
                     remote_path: remote_path.to_string(),
                 })
                 .unwrap(),
-                Duration::from_secs(120),
+                Duration::from_secs(3600),
             )
             .await;
 
@@ -492,14 +579,15 @@ async fn handle_download_binary(
     downloads: &Arc<Mutex<HashMap<Uuid, DownloadReceiver>>>,
     raw: &[u8],
 ) {
-    let Ok(frame) = BinaryFrame::decode(raw) else {
+    let Ok((stream_id, _seq, flags, payload)) = BinaryFrame::decode_ref(raw) else {
         return;
     };
     let mut map = downloads.lock().await;
-    let Some(dl) = map.get_mut(&frame.stream_id) else {
+    let Some(dl) = map.get_mut(&stream_id) else {
         return;
     };
-    if (frame.flags & BINARY_FLAG_ABORT) != 0 {
+    dl.last_activity = Instant::now();
+    if (flags & BINARY_FLAG_ABORT) != 0 {
         dl.aborted = true;
         dl.finished = true;
         if let Some(tx) = dl.eof_notify.take() {
@@ -510,8 +598,8 @@ async fn handle_download_binary(
         }
         return;
     }
-    if !frame.payload.is_empty() {
-        if let Err(e) = dl.file.write_all(&frame.payload) {
+    if !payload.is_empty() {
+        if let Err(e) = dl.file.write_all(payload) {
             dl.aborted = true;
             dl.finished = true;
             if let Some(tx) = dl.eof_notify.take() {
@@ -519,11 +607,18 @@ async fn handle_download_binary(
             }
             return;
         }
-        dl.hasher.update(&frame.payload);
-        dl.bytes += frame.payload.len() as u64;
+        dl.hasher.update(payload);
+        dl.bytes += payload.len() as u64;
     }
-    if (frame.flags & BINARY_FLAG_EOF) != 0 {
-        let _ = dl.file.flush();
+    if (flags & BINARY_FLAG_EOF) != 0 {
+        if let Err(e) = dl.file.flush() {
+            dl.aborted = true;
+            dl.finished = true;
+            if let Some(tx) = dl.eof_notify.take() {
+                let _ = tx.send(Err(RpcError::new(ErrorCode::TransferError, e.to_string())));
+            }
+            return;
+        }
         dl.finished = true;
         let digest = hex::encode(dl.hasher.clone().finalize());
         if let Some(tx) = dl.eof_notify.take() {

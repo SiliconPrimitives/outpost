@@ -81,6 +81,7 @@ pub async fn serve_with_state(listener: TcpListener, state: Arc<HubState>) -> Re
 
         loop {
             let (tcp_stream, _) = listener.accept().await?;
+            let _ = tcp_stream.set_nodelay(true);
             let acceptor = acceptor.clone();
             let app = app.clone();
             tokio::spawn(async move {
