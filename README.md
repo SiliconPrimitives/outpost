@@ -211,7 +211,7 @@ Workers do **not** require repositories to be cloned ahead of time. By default, 
 * **Sessions:** `start_session`, `session_status`, `end_session`
 * **Execution:** `run_command` (stateful `cwd`/`env`, auto-backgrounds after `wait_ms`), `manage_task` (`list` | `status` | `send_input` | `kill`)
 * **Filesystem & Search:** `read_file`, `write_file`, `edit_file`, `list_dir`, `find_files`, `grep`
-* **Transfer & Git Sync:** `put_file`, `fetch_file`, `git_sync_push`, `git_sync_pull`
+* **Transfer & Git Sync:** `put_file`, `fetch_file` (inline for fast files, optional `background=true` / `wait_ms` for multi-GiB models), `manage_transfer` (`list` | `status` | `wait` | `cancel` with live progress/ETA & MCP completion notifications), `git_sync_push`, `git_sync_pull`
 
 ### Hub HTTP API
 * `GET /api/v1/info` — Hub `protocol_version`, `app_version`, uptime, worker/session/queue counts, and `recent_incompatible_peers`.

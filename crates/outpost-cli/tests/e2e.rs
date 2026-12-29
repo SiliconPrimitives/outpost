@@ -1,6 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use outpost_hub::{config::HubConfig, state::HubState};
-use outpost_mcp::{ClientConfig, HubClient, mcp::dispatch_tool};
+use outpost_mcp::{
+    ClientConfig, HubClient, TransferManager,
+    mcp::{dispatch_tool, dispatch_tool_with_transfers},
+    transfers::TransferSnapshot,
+};
 use outpost_protocol::*;
 use outpost_worker::{config::WorkerConfig, session::WorkerRuntime};
 use serde_json::json;
@@ -40,7 +44,7 @@ async fn spawn_worker(ws_base: &str, worker_id: &str, data_dir: std::path::PathB
     });
 }
 
-async fn wait_for_worker(client: &HubClient, worker_id: &str) {
+async fn wait_for_worker(client: &std::sync::Arc<HubClient>, worker_id: &str) {
     for _ in 0..40 {
         let v = dispatch_tool(client, "list_workers", json!({})).await.unwrap();
         let res: ListWorkersResult = serde_json::from_value(v).unwrap();
@@ -522,6 +526,109 @@ async fn test_e2e_fifo_queue_wakeup_and_long_task_idle_protection() {
     let s2: StartSessionResult = serde_json::from_value(waiter.await.unwrap().unwrap()).unwrap();
     assert_eq!(s2.worker_id, "w-queue");
     dispatch_tool(&client, "end_session", json!({ "session_id": s2.session_id }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_e2e_background_transfer_manage_and_notification() {
+    let (ws_base, _http_base, _state) = spawn_hub(HubConfig::default()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    spawn_worker(&ws_base, "w-xfer", tmp.path().join("worker-xfer"), "xfer").await;
+
+    let client = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "test-client-xfer".into(),
+    });
+    client.connect().await.unwrap();
+    wait_for_worker(&client, "w-xfer").await;
+
+    let transfers = TransferManager::new();
+    let (ntx, mut nrx) = tokio::sync::mpsc::channel(32);
+
+    let s: StartSessionResult = serde_json::from_value(
+        dispatch_tool(&client, "start_session", json!({ "worker_id": "w-xfer" }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Create an 8 MiB payload and launch background put_file
+    let src = tmp.path().join("model.gguf");
+    let data = vec![0x5Au8; 8 * 1024 * 1024];
+    std::fs::write(&src, &data).unwrap();
+
+    let started: TransferSnapshot = serde_json::from_value(
+        dispatch_tool_with_transfers(
+            &client,
+            &transfers,
+            Some(ntx.clone()),
+            None,
+            "put_file",
+            json!({
+                "session_id": s.session_id,
+                "local_path": src.to_string_lossy(),
+                "remote_path": "model.gguf",
+                "background": true
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(started.direction, "put");
+    assert_eq!(started.total_bytes, Some(data.len() as u64));
+
+    // Wait via manage_transfer(action="wait")
+    let finished: TransferSnapshot = serde_json::from_value(
+        dispatch_tool_with_transfers(
+            &client,
+            &transfers,
+            Some(ntx.clone()),
+            None,
+            "manage_transfer",
+            json!({
+                "action": "wait",
+                "transfer_id": started.transfer_id,
+                "wait_ms": 10000
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(finished.status, "completed");
+    assert_eq!(finished.bytes_transferred, data.len() as u64);
+    assert!(finished.sha256.is_some());
+
+    // Verify MCP notifications/message completion event was emitted
+    let notif = tokio::time::timeout(Duration::from_secs(2), nrx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notif.get("method").and_then(|v| v.as_str()), Some("notifications/message"));
+    assert_eq!(
+        notif["params"]["data"]["transfer_id"].as_str(),
+        Some(started.transfer_id.as_str())
+    );
+    assert_eq!(notif["params"]["data"]["status"].as_str(), Some("completed"));
+
+    // Verify manage_transfer(action="list") reports it
+    let list_val = dispatch_tool_with_transfers(
+        &client,
+        &transfers,
+        None,
+        None,
+        "manage_transfer",
+        json!({ "action": "list" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_val["active_transfers"].as_u64(), Some(0));
+    assert_eq!(list_val["transfers"].as_array().unwrap().len(), 1);
+
+    dispatch_tool(&client, "end_session", json!({ "session_id": s.session_id }))
         .await
         .unwrap();
 }

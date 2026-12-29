@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::{
@@ -38,6 +39,7 @@ struct DownloadReceiver {
     hasher: Sha256,
     bytes: u64,
     last_activity: Instant,
+    progress_counter: Option<Arc<AtomicU64>>,
     finished: bool,
     aborted: bool,
     eof_notify: Option<oneshot::Sender<Result<(u64, String), RpcError>>>,
@@ -298,6 +300,17 @@ impl HubClient {
         stream_id: Uuid,
         local_path: &Path,
     ) -> Result<(u64, String), RpcError> {
+        self.stream_file_upload_with_progress(stream_id, local_path, None, None)
+            .await
+    }
+
+    pub async fn stream_file_upload_with_progress(
+        &self,
+        stream_id: Uuid,
+        local_path: &Path,
+        progress: Option<Arc<AtomicU64>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(u64, String), RpcError> {
         let tx = self.get_ws_tx().await?;
         let f = File::open(local_path).map_err(|e| {
             RpcError::new(
@@ -313,6 +326,23 @@ impl HubClient {
         let mut hasher = Sha256::new();
 
         loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                let abort = BinaryFrame::encode_slice(stream_id, seq, BINARY_FLAG_ABORT, &[]);
+                let _ = tx
+                    .bin
+                    .send(ClientBinItem::Frame(Message::Binary(abort.into())))
+                    .await;
+                let (ftx, frx) = oneshot::channel();
+                let _ = tx.bin.send(ClientBinItem::Flush(ftx)).await;
+                let _ = frx.await;
+                return Err(RpcError::new(
+                    ErrorCode::TransferError,
+                    "transfer canceled",
+                ));
+            }
             let n = reader
                 .read(&mut buf)
                 .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
@@ -337,6 +367,9 @@ impl HubClient {
                 .send(ClientBinItem::Frame(Message::Binary(encoded.into())))
                 .await
                 .map_err(|e| RpcError::new(ErrorCode::TransferError, e.to_string()))?;
+            if let Some(ref p) = progress {
+                p.store(total, Ordering::Relaxed);
+            }
             seq += 1;
         }
 
@@ -344,6 +377,16 @@ impl HubClient {
     }
 
     pub async fn register_download(&self, stream_id: Uuid, temp_path: PathBuf) -> Result<(), RpcError> {
+        self.register_download_with_progress(stream_id, temp_path, None)
+            .await
+    }
+
+    pub async fn register_download_with_progress(
+        &self,
+        stream_id: Uuid,
+        temp_path: PathBuf,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Result<(), RpcError> {
         let file = File::create(&temp_path)
             .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
         self.downloads.lock().await.insert(
@@ -354,6 +397,7 @@ impl HubClient {
                 hasher: Sha256::new(),
                 bytes: 0,
                 last_activity: Instant::now(),
+                progress_counter: progress,
                 finished: false,
                 aborted: false,
                 eof_notify: None,
@@ -363,6 +407,14 @@ impl HubClient {
     }
 
     pub async fn wait_download(&self, stream_id: Uuid) -> Result<(PathBuf, u64, String), RpcError> {
+        self.wait_download_with_cancel(stream_id, None).await
+    }
+
+    pub async fn wait_download_with_cancel(
+        &self,
+        stream_id: Uuid,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(PathBuf, u64, String), RpcError> {
         let mut rx_opt = {
             let mut map = self.downloads.lock().await;
             let Some(dl) = map.get_mut(&stream_id) else {
@@ -382,7 +434,17 @@ impl HubClient {
 
         if let Some(ref mut rx) = rx_opt {
             loop {
-                match tokio::time::timeout(Duration::from_secs(5), &mut *rx).await {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    self.cancel_download(stream_id).await;
+                    return Err(RpcError::new(
+                        ErrorCode::TransferError,
+                        "transfer canceled",
+                    ));
+                }
+                match tokio::time::timeout(Duration::from_millis(500), &mut *rx).await {
                     Ok(Ok(Ok(_))) => break,
                     Ok(Ok(Err(e))) => {
                         if let Some(dl) = self.downloads.lock().await.remove(&stream_id) {
@@ -450,6 +512,19 @@ impl HubClient {
         remote_path: &str,
         overwrite: bool,
     ) -> Result<PutFileCommitResult, RpcError> {
+        self.put_file_with_progress(session_id, local_path, remote_path, overwrite, None, None)
+            .await
+    }
+
+    pub async fn put_file_with_progress(
+        &self,
+        session_id: &str,
+        local_path: &Path,
+        remote_path: &str,
+        overwrite: bool,
+        progress: Option<Arc<AtomicU64>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<PutFileCommitResult, RpcError> {
         if !local_path.is_file() {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
@@ -483,7 +558,9 @@ impl HubClient {
         let prep: PutFilePrepareResult = serde_json::from_value(prep_val)
             .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
 
-        let (_bytes, sha256) = self.stream_file_upload(prep.stream_id, local_path).await?;
+        let (_bytes, sha256) = self
+            .stream_file_upload_with_progress(prep.stream_id, local_path, progress, cancel)
+            .await?;
 
         let commit_val = self
             .call_rpc(
@@ -509,6 +586,19 @@ impl HubClient {
         local_path: &Path,
         overwrite: bool,
     ) -> Result<FetchFileResult, RpcError> {
+        self.fetch_file_with_progress(session_id, remote_path, local_path, overwrite, None, None)
+            .await
+    }
+
+    pub async fn fetch_file_with_progress(
+        &self,
+        session_id: &str,
+        remote_path: &str,
+        local_path: &Path,
+        overwrite: bool,
+        progress: Option<Arc<AtomicU64>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<FetchFileResult, RpcError> {
         if local_path.exists() && !overwrite {
             return Err(RpcError::new(
                 ErrorCode::InvalidParams,
@@ -531,7 +621,8 @@ impl HubClient {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .join(format!(".outpost-fetch-{stream_id}.tmp"));
-        self.register_download(stream_id, tmp_path).await?;
+        self.register_download_with_progress(stream_id, tmp_path, progress)
+            .await?;
 
         let rpc_res = self
             .call_rpc(
@@ -555,7 +646,7 @@ impl HubClient {
             }
         };
 
-        let (dl_tmp, _bytes, digest) = self.wait_download(stream_id).await?;
+        let (dl_tmp, _bytes, digest) = self.wait_download_with_cancel(stream_id, cancel).await?;
         if digest != fetch_res.sha256 {
             let _ = std::fs::remove_file(&dl_tmp);
             return Err(RpcError::new(
@@ -609,6 +700,9 @@ async fn handle_download_binary(
         }
         dl.hasher.update(payload);
         dl.bytes += payload.len() as u64;
+        if let Some(ref p) = dl.progress_counter {
+            p.store(dl.bytes, Ordering::Relaxed);
+        }
     }
     if (flags & BINARY_FLAG_EOF) != 0 {
         if let Err(e) = dl.file.flush() {

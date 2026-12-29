@@ -1,12 +1,14 @@
 use crate::git_local;
 use crate::hub_client::HubClient;
+use crate::transfers::TransferManager;
 use anyhow::Result;
 use outpost_protocol::*;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 use tracing::{debug, error};
 
 pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
@@ -18,8 +20,27 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
         error!(error = %e, "initial hub connection failed; will retry on tool calls");
     }
 
+    let transfers = Arc::new(TransferManager::new());
+    let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+
+    // Single stdout writer task so background transfer notifications never interleave
+    // with synchronous JSON-RPC responses.
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(val) = out_rx.recv().await {
+            if let Ok(mut s) = serde_json::to_string(&val) {
+                s.push('\n');
+                if stdout.write_all(s.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdout.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
 
     while let Some(line) = lines.next_line().await? {
@@ -35,7 +56,7 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                     "id": null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
                 });
-                write_json_line(&mut stdout, &err).await?;
+                let _ = out_tx.send(err).await;
                 continue;
             }
         };
@@ -63,7 +84,8 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                     "result": {
                         "protocolVersion": proto,
                         "capabilities": {
-                            "tools": {}
+                            "tools": {},
+                            "logging": {}
                         },
                         "serverInfo": {
                             "name": "outpost",
@@ -81,7 +103,20 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
             "tools/call" => {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match dispatch_tool(&client, tool_name, args).await {
+                let progress_token = params
+                    .get("_meta")
+                    .and_then(|m| m.get("progressToken"))
+                    .cloned();
+                match dispatch_tool_with_transfers(
+                    &client,
+                    &transfers,
+                    Some(out_tx.clone()),
+                    progress_token,
+                    tool_name,
+                    args,
+                )
+                .await
+                {
                     Ok(val) => {
                         let text = serde_json::to_string_pretty(&val).unwrap_or_default();
                         json!({
@@ -94,7 +129,8 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                         })
                     }
                     Err(rpc_err) => {
-                        let text = serde_json::to_string_pretty(&rpc_err).unwrap_or_else(|_| rpc_err.to_string());
+                        let text = serde_json::to_string_pretty(&rpc_err)
+                            .unwrap_or_else(|_| rpc_err.to_string());
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -113,21 +149,31 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
             }),
         };
 
-        write_json_line(&mut stdout, &response).await?;
+        let _ = out_tx.send(response).await;
     }
 
+    drop(out_tx);
+    let _ = writer.await;
     Ok(())
 }
 
-async fn write_json_line(stdout: &mut tokio::io::Stdout, val: &Value) -> Result<()> {
-    let mut s = serde_json::to_string(val)?;
-    s.push('\n');
-    stdout.write_all(s.as_bytes()).await?;
-    stdout.flush().await?;
-    Ok(())
+pub async fn dispatch_tool(
+    client: &Arc<HubClient>,
+    name: &str,
+    args: Value,
+) -> Result<Value, RpcError> {
+    let transfers = TransferManager::new();
+    dispatch_tool_with_transfers(client, &transfers, None, None, name, args).await
 }
 
-pub async fn dispatch_tool(client: &HubClient, name: &str, args: Value) -> Result<Value, RpcError> {
+pub async fn dispatch_tool_with_transfers(
+    client: &Arc<HubClient>,
+    transfers: &TransferManager,
+    notify_tx: Option<mpsc::Sender<Value>>,
+    progress_token: Option<Value>,
+    name: &str,
+    args: Value,
+) -> Result<Value, RpcError> {
     let default_timeout = Duration::from_secs(90);
     match name {
         "hub_info" => client.call_rpc("hub.info", json!({}), Duration::from_secs(15)).await,
@@ -158,24 +204,56 @@ pub async fn dispatch_tool(client: &HubClient, name: &str, args: Value) -> Resul
         "find_files" => client.call_rpc("session.find_files", args, default_timeout).await,
         "grep" => client.call_rpc("session.grep", args, default_timeout).await,
         "put_file" => {
-            let session_id = req_str(&args, "session_id")?;
-            let local_path = req_str(&args, "local_path")?;
-            let remote_path = req_str(&args, "remote_path")?;
+            let session_id = req_str(&args, "session_id")?.to_string();
+            let local_path = PathBuf::from(req_str(&args, "local_path")?);
+            let remote_path = req_str(&args, "remote_path")?.to_string();
             let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
-            let res = client
-                .put_file(session_id, Path::new(local_path), remote_path, overwrite)
+            let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
+            let snap = transfers
+                .start_put(
+                    client.clone(),
+                    notify_tx,
+                    progress_token,
+                    session_id,
+                    local_path,
+                    remote_path,
+                    overwrite,
+                    background,
+                    wait_ms,
+                )
                 .await?;
-            Ok(serde_json::to_value(res).unwrap())
+            Ok(serde_json::to_value(snap).unwrap())
         }
         "fetch_file" => {
-            let session_id = req_str(&args, "session_id")?;
-            let remote_path = req_str(&args, "remote_path")?;
-            let local_path = req_str(&args, "local_path")?;
+            let session_id = req_str(&args, "session_id")?.to_string();
+            let remote_path = req_str(&args, "remote_path")?.to_string();
+            let local_path = PathBuf::from(req_str(&args, "local_path")?);
             let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
-            let res = client
-                .fetch_file(session_id, remote_path, Path::new(local_path), overwrite)
+            let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
+            let snap = transfers
+                .start_fetch(
+                    client.clone(),
+                    notify_tx,
+                    progress_token,
+                    session_id,
+                    remote_path,
+                    local_path,
+                    overwrite,
+                    background,
+                    wait_ms,
+                )
                 .await?;
-            Ok(serde_json::to_value(res).unwrap())
+            Ok(serde_json::to_value(snap).unwrap())
+        }
+        "manage_transfer" => {
+            let action = req_str(&args, "action")?;
+            let transfer_id = args.get("transfer_id").and_then(|v| v.as_str());
+            let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
+            transfers
+                .manage(action, transfer_id, wait_ms, notify_tx, progress_token)
+                .await
         }
         "git_sync_push" => {
             let session_id = req_str(&args, "session_id")?;
@@ -404,7 +482,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "put_file",
-            "description": "Stream a local file directly host-to-host onto the worker without passing file contents through LLM context.",
+            "description": "Stream a local file directly host-to-host onto the worker without passing file contents through LLM context. Small files finish inline; large files (or background=true) run asynchronously and return a transfer_id manageable via manage_transfer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "local_path", "remote_path"],
@@ -412,13 +490,15 @@ pub fn tool_definitions() -> Value {
                     "session_id": { "type": "string" },
                     "local_path": { "type": "string" },
                     "remote_path": { "type": "string" },
-                    "overwrite": { "type": "boolean" }
+                    "overwrite": { "type": "boolean" },
+                    "background": { "type": "boolean", "description": "Return immediately with a transfer_id and run the upload in the background." },
+                    "wait_ms": { "type": "integer", "description": "Milliseconds to wait before returning status=running with transfer_id (default 30000)." }
                 }
             }
         },
         {
             "name": "fetch_file",
-            "description": "Stream a remote file directly host-to-host from the worker onto local disk without passing file contents through LLM context.",
+            "description": "Stream a remote file directly host-to-host from the worker onto local disk without passing file contents through LLM context. Small files finish inline; large files (or background=true) run asynchronously and return a transfer_id manageable via manage_transfer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "remote_path", "local_path"],
@@ -426,7 +506,22 @@ pub fn tool_definitions() -> Value {
                     "session_id": { "type": "string" },
                     "remote_path": { "type": "string" },
                     "local_path": { "type": "string" },
-                    "overwrite": { "type": "boolean" }
+                    "overwrite": { "type": "boolean" },
+                    "background": { "type": "boolean", "description": "Return immediately with a transfer_id and run the download in the background." },
+                    "wait_ms": { "type": "integer", "description": "Milliseconds to wait before returning status=running with transfer_id (default 30000)." }
+                }
+            }
+        },
+        {
+            "name": "manage_transfer",
+            "description": "List, inspect progress (bytes, percent, MiB/s, ETA), wait for completion, or cancel background put_file / fetch_file transfers.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "status", "wait", "cancel"] },
+                    "transfer_id": { "type": "string" },
+                    "wait_ms": { "type": "integer", "description": "For action=wait: milliseconds to wait for completion (default 30000, max 300000)." }
                 }
             }
         },
