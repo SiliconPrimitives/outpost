@@ -90,7 +90,8 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                         "serverInfo": {
                             "name": "outpost",
                             "version": APP_VERSION
-                        }
+                        },
+                        "instructions": "OUTPOST WORKFLOW: Open ONE session per target hardware worker with start_session and REUSE that same session_id throughout the entire conversation for all commands, builds, tests, file edits, transfers, and git_sync_push/git_sync_pull calls. Do NOT start and end a new session for each individual task: idle sessions automatically suspend to release the machine lock for other agents and transparently revive on your next tool call with your cwd, env, git worktrees, and build artifacts (target/, build/) intact. Only call end_session when you are completely done with that worker."
                     }
                 })
             }
@@ -319,7 +320,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "start_session",
-            "description": "Acquire an exclusive stateful session on a specific worker or any free worker matching hardware traits. Sessions isolate workdirs/worktrees and transparently hibernate when idle.",
+            "description": "Acquire an exclusive stateful session on a specific worker or any free worker matching hardware traits. IMPORTANT: Open ONE session per hardware target and REUSE its session_id across all tasks for the entire conversation—do NOT create a new session per task. Idle sessions automatically suspend to free the machine lock and transparently revive on your next tool call with cwd, env, git worktrees, and build caches preserved.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -347,7 +348,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "end_session",
-            "description": "End a session, terminating its tasks, releasing the worker lock, and purging its isolated session workdir/worktrees.",
+            "description": "Permanently end a session, terminating tasks, releasing the worker lock, and purging its isolated workdir, git worktrees, and build artifacts. IMPORTANT: Only call this when you are completely finished with this hardware target for the conversation—do NOT call end_session between tasks (idle sessions automatically suspend and release the lock without losing your workspace).",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
@@ -527,7 +528,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "git_sync_push",
-            "description": "Sync a local Git repo (HEAD + uncommitted changes + non-ignored untracked files) into the session's isolated remote worktree via a delta bundle without creating local WIP commits. Preserves .gitignored build outputs and unchanged file mtimes.",
+            "description": "Sync a local Git repo (HEAD + uncommitted changes + non-ignored untracked files) into the session's isolated remote worktree via a delta bundle without creating local WIP commits. Reuse the same session_id across edit/build cycles so incremental builds, .gitignored build outputs (target/, build/), and unchanged file mtimes are preserved.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "local_repo_path"],
