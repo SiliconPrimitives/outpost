@@ -86,6 +86,11 @@ enum Commands {
         #[arg(long, env = "OUTPOST_ADMIN_TOKEN")]
         admin_token: Option<String>,
     },
+    /// Print locally auto-detected CPU/GPU traits without connecting to a Hub
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show binary and protocol SemVer versions
     Version,
 }
@@ -263,6 +268,7 @@ async fn main() -> Result<()> {
                             w.epoch,
                             w.current_session_id.as_deref().unwrap_or("-")
                         );
+                        print_traits_summary("      ", &w.traits);
                     }
                 }
                 if !info.recent_incompatible_peers.is_empty() {
@@ -302,9 +308,75 @@ async fn main() -> Result<()> {
             println!("{status}: {text}");
             Ok(())
         }
+        Commands::Probe { json } => {
+            let traits = outpost_worker::platform::detect_traits();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&traits)?);
+            } else {
+                println!("Detected local hardware traits:");
+                print_traits_summary("  ", &traits);
+            }
+            Ok(())
+        }
         Commands::Version => {
             println!("outpost {} (protocol {})", APP_VERSION, PROTOCOL_VERSION);
             Ok(())
         }
+    }
+}
+
+fn print_traits_summary(indent: &str, traits: &Traits) {
+    let a = &traits.attributes;
+    let os = a.get("os").map(String::as_str).unwrap_or("?");
+    let arch = a.get("arch").map(String::as_str).unwrap_or("?");
+    let ram = a.get("ram_gb").map(|s| format!("{s} GiB")).unwrap_or_else(|| "?".into());
+
+    let cpu_tuple = format!(
+        "{}/{}/{}/{}",
+        a.get("cpu.vendor").map(String::as_str).unwrap_or("?"),
+        a.get("cpu.family").map(String::as_str).unwrap_or("?"),
+        a.get("cpu.uarch").map(String::as_str).unwrap_or("?"),
+        a.get("cpu.model").map(String::as_str).unwrap_or("?"),
+    );
+    let cpu_cores = a.get("cpu.cores").map(String::as_str).unwrap_or("?");
+    let cpu_name = a
+        .get("cpu.name")
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    println!(
+        "{indent}host: {os}/{arch}  ram={ram}  cpu={cpu_tuple} [{cpu_cores}c]{cpu_name}"
+    );
+
+    let gpu_count: usize = a
+        .get("gpu.count")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    for i in 0..gpu_count {
+        let p = format!("gpu.{i}");
+        let g_tuple = format!(
+            "{}/{}/{}/{}",
+            a.get(&format!("{p}.vendor")).map(String::as_str).unwrap_or("?"),
+            a.get(&format!("{p}.family")).map(String::as_str).unwrap_or("?"),
+            a.get(&format!("{p}.uarch")).map(String::as_str).unwrap_or("?"),
+            a.get(&format!("{p}.model")).map(String::as_str).unwrap_or("?"),
+        );
+        let cu = a
+            .get(&format!("{p}.cu"))
+            .map(|c| format!(" {c}CU"))
+            .unwrap_or_default();
+        let vram = a
+            .get(&format!("{p}.vram_gb"))
+            .map(|v| format!(" {v}GiB"))
+            .unwrap_or_default();
+        let gname = a
+            .get(&format!("{p}.name"))
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        println!("{indent}gpu.{i}: {g_tuple}{cu}{vram}{gname}");
+    }
+
+    if !traits.tags.is_empty() {
+        let tags: Vec<&str> = traits.tags.iter().map(String::as_str).collect();
+        println!("{indent}tags: [{}]", tags.join(", "));
     }
 }

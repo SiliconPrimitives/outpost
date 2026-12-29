@@ -172,11 +172,20 @@ Each worker reports:
 * **`attributes: BTreeMap<String, String>`** — structured key-value properties.
 * **`tags: BTreeSet<String>`** — freeform boolean labels.
 
-#### Auto-Detected Attributes (Linux v1)
+#### Auto-Detected Attributes (Linux v1, aligned with `spasm`)
 Populated automatically at startup (can be overridden in `worker.toml`):
-* `os` (`linux`), `arch` (`x86_64`, `aarch64`, `armv7`), `kernel`, `hostname`
-* `cpu_cores`, `ram_gb`
-* Best-effort probes: `gpu.vendor` (`nvidia`, `amd`, `intel`), `gpu.model`, `cuda` (`true`/`false`), `rocm`, `vulkan`, `docker`
+* **Host:** `os`, `arch`, `kernel`, `hostname`, `ram_gb`, `kfd`, `docker`, `board.model` (from `/proc/device-tree/model` on ARM SBCs)
+* **CPU (`vendor / family / uarch / model`):**
+  * `cpu.vendor` (`amd`, `intel`, `arm`, `apple`, `qualcomm`, etc.)
+  * `cpu.family` (`x86_64`, `aarch64`, `arm`)
+  * `cpu.uarch` (`avx512`, `avx2`, `x86_64`, `sve2`, `sve`, `neon`)
+  * `cpu.model` (`x86_64_avx512`, `x86_64_avx2`, `x86_64`, `aarch64_sve2`, `aarch64_neon`, etc.)
+  * `cpu.name`, `cpu.cores` (physical), `cpu.threads` (logical)
+* **GPUs (all connected GPUs indexed `gpu.0.*`, `gpu.1.*`, ... + primary `gpu.*`):**
+  * `gpu.count`
+  * `gpu.<i>.vendor` (`amd`, `nvidia`, `intel`), `gpu.<i>.family` (`rdna`, `cdna`, `gcn`, `blackwell`, `hopper`, `ada`, `ampere`, `xe`), `gpu.<i>.uarch` (`rdna35`, `rdna4`, `rdna3`, `cdna3`, `sm89`, `sm90`, `sm120`, `xe2_hpg`), `gpu.<i>.model` (`gfx1150`, `gfx1201`, `sm_89`, PCI device ID)
+  * `gpu.<i>.name`, `gpu.<i>.cu`, `gpu.<i>.vram_gb`, `gpu.<i>.unified_mem`, `gpu.<i>.has_display`, `gpu.<i>.pci_bus_id`, `gpu.<i>.drm_render`
+  * Auto-populated searchable `tags` for every detected CPU & GPU target (e.g. `gfx1150`, `rdna35`, `rdna4`, `x86_64_avx512`, `kfd`, `apu`, `dgpu`) so multi-GPU matching works via `tags=["gfx1150"]` regardless of GPU index.
 
 #### Static Attributes & Tags (from `worker.toml`)
 Arbitrary hardware traits that cannot be auto-detected, e.g.:
