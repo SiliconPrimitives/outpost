@@ -1,0 +1,9 @@
+# Example Outpost MCP Client configuration
+# Use with: outpost mcp --config examples/client.toml
+hub_url = "ws://127.0.0.1:8443/ws/client"
+
+# Optional bearer token (must match hub's client_token; can also use OUTPOST_CLIENT_TOKEN)
+# token = "change-me-client-secret"
+
+# Optional identifier shown in Hub logs (defaults to mcp-<hostname>-<pid>)
+# client_id = "dev-laptop-mcp"

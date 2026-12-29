@@ -1,16 +1,27 @@
 # Example Outpost Worker configuration
+# Use with: outpost worker --config examples/worker.toml
 worker_id = "arm64-sbc-01"
 hub_url = "ws://127.0.0.1:8443/ws/worker"
+
+# Optional bearer token (must match hub's worker_token; can also use OUTPOST_WORKER_TOKEN)
 # token = "change-me-worker-secret"
+
+# Directory for shared bare git mirrors, session workdirs/worktrees, and logs
+# Defaults to ~/.outpost-worker
 data_dir = "/home/user/.outpost-worker"
 
-# Optional: inject shared build cache env vars into new sessions
+# Maximum size in bytes for a single put_file / fetch_file / git bundle transfer (default 512 MiB)
+# max_transfer_bytes = 536870912
+
+# Optional: environment variables injected into every new session
 [default_env]
+# RUSTC_WRAPPER = "sccache"
 # CARGO_TARGET_DIR = "/home/user/.outpost-worker/shared-cargo-target"
 
 # Optional: restrict file tools to specific directories (empty = unrestricted)
 # allowed_roots = ["/home/user/.outpost-worker", "/home/user/git"]
 
+# Static hardware tags and attributes (merged on top of auto-detected CPU/GPU traits)
 [traits]
 tags = ["sbc", "hil"]
 
