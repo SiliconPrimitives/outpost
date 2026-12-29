@@ -572,6 +572,29 @@ fn render_node_has_connected_display(render_minor: u32) -> bool {
     false
 }
 
+/// Classify whether an AMD KFD GPU node is an APU (unified memory) vs discrete GPU.
+/// Note: Linux KFD prints `local_mem_size 0` for both APUs and dGPUs on modern kernels,
+/// so we check DRM `mem_info_vram_vendor` and compare KFD VRAM bank size vs DRM `mem_info_vram_total`.
+pub fn classify_amd_is_apu(
+    has_vram_vendor: bool,
+    kfd_vram_bytes: u64,
+    drm_vram_total: u64,
+) -> bool {
+    if has_vram_vendor {
+        return false;
+    }
+    if kfd_vram_bytes == 0 {
+        return true;
+    }
+    if drm_vram_total > 0 {
+        // On APUs, KFD's heap_type=1 bank reflects unified TTM/system memory (much larger
+        // than the small BIOS VRAM carveout reported in DRM `mem_info_vram_total`).
+        // On dGPUs, both report the exact physical VRAM size.
+        return kfd_vram_bytes > drm_vram_total;
+    }
+    false
+}
+
 /// Discover AMD GPUs from Linux KFD topology (same sysfs mechanism as `spasm-runtime/src/topology.rs`).
 #[cfg(target_os = "linux")]
 fn discover_kfd_amd_gpus() -> Vec<DetectedGpu> {
@@ -602,7 +625,6 @@ fn discover_kfd_amd_gpus() -> Vec<DetectedGpu> {
         let cu_count = simd_count / simd_per_cu;
         let drm_render_minor = get_kfd_prop(&props, "drm_render_minor") as u32;
         let gfx_target_version = get_kfd_prop(&props, "gfx_target_version") as u32;
-        let is_apu = get_kfd_prop(&props, "local_mem_size") == 0;
 
         let pci_domain = get_kfd_prop(&props, "domain") as u32;
         let pci_loc = get_kfd_prop(&props, "location_id") as u32;
@@ -616,27 +638,36 @@ fn discover_kfd_amd_gpus() -> Vec<DetectedGpu> {
 
         let (vendor, family, uarch, model) = classify_amd_gfx_version(gfx_target_version);
 
-        // Compute VRAM (or VRAM + GTT on APUs, matching spasm-runtime)
+        // Read KFD VRAM bank(s) and DRM sysfs memory info to distinguish APU vs dGPU
         let dev_dir = Path::new("/sys/class/drm")
             .join(format!("renderD{drm_render_minor}"))
             .join("device");
-        let mut vram_bytes = 0u64;
-        if is_apu {
-            let vram = read_u64_sysfs(&dev_dir.join("mem_info_vram_total"));
-            let gtt = read_u64_sysfs(&dev_dir.join("mem_info_gtt_total"));
-            vram_bytes = vram.saturating_add(gtt);
-        }
-        if vram_bytes == 0 {
-            if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
-                for b in banks.flatten() {
-                    let bprops = parse_kfd_kv(&b.path().join("properties"));
-                    let heap = get_kfd_prop(&bprops, "heap_type");
-                    if heap == 1 || heap == 2 {
-                        vram_bytes += get_kfd_prop(&bprops, "size_in_bytes");
-                    }
+        let drm_vram_total = read_u64_sysfs(&dev_dir.join("mem_info_vram_total"));
+        let drm_gtt_total = read_u64_sysfs(&dev_dir.join("mem_info_gtt_total"));
+        let has_vram_vendor = fs::read_to_string(dev_dir.join("mem_info_vram_vendor"))
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let mut kfd_vram_bytes = 0u64;
+        if let Ok(banks) = fs::read_dir(node_path.join("mem_banks")) {
+            for b in banks.flatten() {
+                let bprops = parse_kfd_kv(&b.path().join("properties"));
+                let heap = get_kfd_prop(&bprops, "heap_type");
+                if heap == 1 || heap == 2 {
+                    kfd_vram_bytes += get_kfd_prop(&bprops, "size_in_bytes");
                 }
             }
         }
+
+        let is_apu = classify_amd_is_apu(has_vram_vendor, kfd_vram_bytes, drm_vram_total);
+        let vram_bytes = if is_apu {
+            let combined = drm_vram_total.saturating_add(drm_gtt_total);
+            if combined > 0 { combined } else { kfd_vram_bytes }
+        } else if drm_vram_total > 0 {
+            drm_vram_total
+        } else {
+            kfd_vram_bytes
+        };
         let vram_gb = if vram_bytes > 0 {
             Some(((vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0)).round().max(1.0) as u64)
         } else {
@@ -932,6 +963,17 @@ mod tests {
             classify_amd_gfx_version(90402),
             ("amd", "cdna".into(), "cdna3".into(), "gfx942".into())
         );
+    }
+
+    #[test]
+    fn test_classify_amd_is_apu() {
+        // Real discrete gfx1201 (32 GiB R9700): has mem_info_vram_vendor, KFD bank == DRM VRAM
+        assert!(!classify_amd_is_apu(true, 34_208_743_424, 34_208_743_424));
+        assert!(!classify_amd_is_apu(false, 34_208_743_424, 34_208_743_424));
+        // Real Strix Point APU (gfx1150): no vram_vendor, KFD bank (128 GiB TTM) > DRM carveout (4 GiB)
+        assert!(classify_amd_is_apu(false, 137_438_953_472, 4_294_967_296));
+        // Older APU with no heap_type=1|2 bank
+        assert!(classify_amd_is_apu(false, 0, 536_870_912));
     }
 
     #[test]
