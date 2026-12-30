@@ -879,6 +879,155 @@ async fn test_e2e_worker_restart_rehydration_named_workspace_repos_and_task_wait
     assert_eq!(std::fs::read_to_string(&build_cache).unwrap(), "warm-build");
 }
 
+#[tokio::test]
+async fn test_e2e_wait_task_reconnect_and_wait_transfer() {
+    let (ws_base, _http_base, _state) = spawn_hub(HubConfig::default()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    spawn_worker(&ws_base, "w-wait", tmp.path().join("worker-wait"), "wait").await;
+
+    let client = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "test-wait".into(),
+    });
+    client.connect().await.unwrap();
+    wait_for_worker(&client, "w-wait").await;
+
+    let s: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "start_session",
+            json!({ "worker_id": "w-wait", "persist_on_disconnect": true }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Launch a ~2s background remote command
+    let bg: RunCommandResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "run_command",
+            json!({
+                "session_id": s.session_id,
+                "command": "sleep 2; echo survived_ws_drop",
+                "wait_ms": 100
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bg.status, "running");
+    let task_id = bg.task_id.unwrap();
+
+    // Start wait_task in the background and simulate a client<->Hub WebSocket disconnect mid-wait
+    let client_wait = client.clone();
+    let sid_wait = s.session_id.clone();
+    let tid_wait = task_id.clone();
+    let waiter = tokio::spawn(async move {
+        dispatch_tool(
+            &client_wait,
+            "wait_task",
+            json!({
+                "session_id": sid_wait,
+                "task_id": tid_wait,
+                "offline_grace_ms": 15000
+            }),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Concurrent tool call works alongside in-flight wait_task
+    let st = dispatch_tool(&client, "session_status", json!({ "session_id": s.session_id }))
+        .await
+        .unwrap();
+    assert_eq!(st["state"].as_str(), Some("active"));
+
+    // Force-drop the WebSocket connection mid-wait -> wait_task must reconnect and finish cleanly!
+    client.disconnect().await;
+
+    let waited_val = waiter.await.unwrap().unwrap();
+    assert_eq!(waited_val["task"]["status"].as_str(), Some("completed"));
+    assert_eq!(waited_val["task"]["exit_code"].as_i64(), Some(0));
+    assert!(
+        waited_val["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("survived_ws_drop"),
+        "expected output to contain survived_ws_drop, got {:?}",
+        waited_val
+    );
+    assert!(
+        waited_val["reconnect_count"].as_u64().unwrap_or(0) >= 1,
+        "expected reconnect_count >= 1, got {:?}",
+        waited_val
+    );
+
+    // Terminal error (missing task_id, e.g., after worker restart) fails fast with diagnostic hint
+    let err = dispatch_tool(
+        &client,
+        "wait_task",
+        json!({ "session_id": s.session_id, "task_id": "task-missing" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert!(err.message.contains("restarted") || err.message.contains("not found"));
+
+    // Verify wait_transfer waits for a background put_file until completion
+    let transfers = TransferManager::new();
+    let src = tmp.path().join("blob.bin");
+    let payload = vec![0xABu8; 4 * 1024 * 1024];
+    std::fs::write(&src, &payload).unwrap();
+
+    let started: TransferSnapshot = serde_json::from_value(
+        dispatch_tool_with_transfers(
+            &client,
+            &transfers,
+            None,
+            None,
+            "put_file",
+            json!({
+                "session_id": s.session_id,
+                "local_path": src.to_string_lossy(),
+                "remote_path": "blob.bin",
+                "background": true
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let done: TransferSnapshot = serde_json::from_value(
+        dispatch_tool_with_transfers(
+            &client,
+            &transfers,
+            None,
+            None,
+            "wait_transfer",
+            json!({ "transfer_id": started.transfer_id }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.bytes_transferred, payload.len() as u64);
+    assert!(done.sha256.is_some());
+
+    dispatch_tool(
+        &client,
+        "end_session",
+        json!({ "session_id": s.session_id, "purge": true }),
+    )
+    .await
+    .unwrap();
+}
+
 fn run_git_cmd(dir: &std::path::Path, args: &[&str]) {
     let st = Command::new("git")
         .current_dir(dir)

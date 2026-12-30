@@ -47,6 +47,7 @@ struct DownloadReceiver {
 
 struct ActiveConn {
     ws_tx: ClientWsTx,
+    alive: Arc<AtomicBool>,
     reader_handle: tokio::task::JoinHandle<()>,
     writer_handle: tokio::task::JoinHandle<()>,
 }
@@ -54,6 +55,7 @@ struct ActiveConn {
 pub struct HubClient {
     config: ClientConfig,
     conn: Mutex<Option<ActiveConn>>,
+    connect_lock: Mutex<()>,
     pending: Arc<Mutex<HashMap<Uuid, oneshot::Sender<WireMessage>>>>,
     downloads: Arc<Mutex<HashMap<Uuid, DownloadReceiver>>>,
 }
@@ -63,9 +65,21 @@ impl HubClient {
         Arc::new(Self {
             config,
             conn: Mutex::new(None),
+            connect_lock: Mutex::new(()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             downloads: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Force-close the current WebSocket connection (useful for reconnect testing or recovery).
+    pub async fn disconnect(&self) {
+        let mut guard = self.conn.lock().await;
+        if let Some(old) = guard.take() {
+            old.alive.store(false, Ordering::SeqCst);
+            old.reader_handle.abort();
+            old.writer_handle.abort();
+        }
+        self.pending.lock().await.clear();
     }
 
     pub async fn connect(&self) -> Result<HelloAck> {
@@ -125,6 +139,8 @@ impl HubClient {
             ctl: ctl_tx.clone(),
             bin: bin_tx,
         };
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_writer = alive.clone();
         let writer_handle = tokio::spawn(async move {
             let mut pending_flushes = Vec::new();
             loop {
@@ -152,6 +168,7 @@ impl HubClient {
                 while batched < 16 && !need_flush {
                     if let Ok(m) = ctl_rx.try_recv() {
                         if ws_sink.feed(m).await.is_err() {
+                            alive_writer.store(false, Ordering::SeqCst);
                             return;
                         }
                         batched += 1;
@@ -159,6 +176,7 @@ impl HubClient {
                         match item {
                             ClientBinItem::Frame(m) => {
                                 if ws_sink.feed(m).await.is_err() {
+                                    alive_writer.store(false, Ordering::SeqCst);
                                     return;
                                 }
                                 batched += 1;
@@ -179,11 +197,13 @@ impl HubClient {
                     let _ = done.send(());
                 }
             }
+            alive_writer.store(false, Ordering::SeqCst);
         });
 
         let pending = self.pending.clone();
         let downloads = self.downloads.clone();
         let tx_pong = ctl_tx;
+        let alive_reader = alive.clone();
         let reader_handle = tokio::spawn(async move {
             while let Some(Ok(frame)) = ws_rx.next().await {
                 match frame {
@@ -207,18 +227,21 @@ impl HubClient {
                     _ => {}
                 }
             }
-            // Fail any in-flight RPCs on disconnect
+            // Mark connection dead immediately and fail any in-flight RPCs on disconnect
+            alive_reader.store(false, Ordering::SeqCst);
             let mut p = pending.lock().await;
             p.clear();
         });
 
         let mut guard = self.conn.lock().await;
         if let Some(old) = guard.take() {
+            old.alive.store(false, Ordering::SeqCst);
             old.reader_handle.abort();
             old.writer_handle.abort();
         }
         *guard = Some(ActiveConn {
             ws_tx,
+            alive,
             reader_handle,
             writer_handle,
         });
@@ -230,7 +253,16 @@ impl HubClient {
         {
             let guard = self.conn.lock().await;
             if let Some(ref c) = *guard {
-                if !c.ws_tx.ctl.is_closed() {
+                if c.alive.load(Ordering::SeqCst) && !c.ws_tx.ctl.is_closed() {
+                    return Ok(c.ws_tx.clone());
+                }
+            }
+        }
+        let _reconnect_guard = self.connect_lock.lock().await;
+        {
+            let guard = self.conn.lock().await;
+            if let Some(ref c) = *guard {
+                if c.alive.load(Ordering::SeqCst) && !c.ws_tx.ctl.is_closed() {
                     return Ok(c.ws_tx.clone());
                 }
             }

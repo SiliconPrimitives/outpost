@@ -445,6 +445,47 @@ impl TransferManager {
         entry.snapshot().await
     }
 
+    pub async fn wait_until_done(
+        &self,
+        transfer_id: &str,
+        timeout_ms: Option<u64>,
+        notify_tx: Option<mpsc::Sender<Value>>,
+        progress_token: Option<Value>,
+    ) -> Result<TransferSnapshot, RpcError> {
+        let entry = self.get_entry(transfer_id).await?;
+        if entry.is_finished().await {
+            return Ok(entry.snapshot().await);
+        }
+
+        let deadline = timeout_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+        loop {
+            let notified = entry.done_notify.notified();
+            if entry.is_finished().await {
+                break;
+            }
+            let step = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        break;
+                    }
+                    (dl - now).min(Duration::from_secs(2))
+                }
+                None => Duration::from_secs(2),
+            };
+            let _ = tokio::time::timeout(step, notified).await;
+
+            if let (Some(tx), Some(tok)) = (&notify_tx, &progress_token) {
+                let snap = entry.snapshot().await;
+                emit_progress(tx, tok, &snap).await;
+            }
+        }
+        Ok(entry.snapshot().await)
+    }
+
     pub async fn manage(
         &self,
         action: &str,

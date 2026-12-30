@@ -4,12 +4,18 @@ use crate::transfers::TransferManager;
 use anyhow::Result;
 use outpost_protocol::*;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
-use tracing::{debug, error};
+use tokio::sync::{Mutex, mpsc};
+use tracing::{debug, error, warn};
+
+const WAIT_TASK_CHUNK_MS: u64 = 60_000;
+const DEFAULT_OFFLINE_GRACE_MS: u64 = 300_000;
+const INITIAL_RECONNECT_BACKOFF_MS: u64 = 500;
+const MAX_RECONNECT_BACKOFF_MS: u64 = 10_000;
 
 pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
     // Establish initial hub connection eagerly so protocol mismatches fail fast
@@ -22,9 +28,10 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
 
     let transfers = Arc::new(TransferManager::new());
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+    let in_flight: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
-    // Single stdout writer task so background transfer notifications never interleave
-    // with synchronous JSON-RPC responses.
+    // Single stdout writer task so concurrent tool responses and notifications never interleave.
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(val) = out_rx.recv().await {
@@ -68,17 +75,26 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
 
         // Notifications have no id and expect no response
         if id.is_none() {
+            if method == "notifications/cancelled" {
+                if let Some(req_id) = params.get("requestId") {
+                    let key = req_id.to_string();
+                    if let Some(handle) = in_flight.lock().await.remove(&key) {
+                        handle.abort();
+                        debug!(request_id = %key, "cancelled in-flight MCP request");
+                    }
+                }
+            }
             continue;
         }
         let id = id.unwrap();
 
-        let response = match method {
+        match method {
             "initialize" => {
                 let proto = params
                     .get("protocolVersion")
                     .and_then(|v| v.as_str())
                     .unwrap_or("2024-11-05");
-                json!({
+                let response = json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
@@ -91,69 +107,103 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                             "name": "outpost",
                             "version": APP_VERSION
                         },
-                        "instructions": "OUTPOST WORKFLOW: (1) Open ONE session per target hardware worker with start_session (passing your Conversation/Session ID as caller_id if available) and REUSE that session_id throughout the conversation; calling start_session with the same caller_id automatically resumes your existing warm session across restarts or /compact, and end_session suspends by default (pass purge=true only to delete the workspace). (2) Prefer Outpost's structured file/search tools (read_file, list_dir, find_files, grep, edit_file, write_file) over single-purpose cat/sed/head/ls/find/grep shell commands—they resolve paths relative to session cwd, include line numbers, handle truncation cleanly, and respect .gitignore. (3) Export repeated env vars once in the session instead of prefixing every run_command. (4) For background commands, prefer manage_task(action='wait', wait_ms=...) over polling action='status' in a loop."
+                        "instructions": "OUTPOST WORKFLOW: (1) Open ONE session per target hardware worker with start_session (passing your Conversation/Session ID as caller_id if available) and REUSE that session_id throughout the conversation; calling start_session with the same caller_id automatically resumes your existing warm session across restarts or /compact, and end_session suspends by default (pass purge=true only to delete the workspace). (2) Prefer Outpost's structured file/search tools (read_file, list_dir, find_files, grep, edit_file, write_file) over single-purpose cat/sed/head/ls/find/grep shell commands—they resolve paths relative to session cwd, include line numbers, handle truncation cleanly, and respect .gitignore. (3) Export repeated env vars once in the session instead of prefixing every run_command. (4) For long-running background commands, call wait_task(session_id, task_id) instead of polling manage_task(action='status') or scheduling long timers (and use wait_transfer(transfer_id) for background put_file/fetch_file transfers)."
                     }
-                })
+                });
+                let _ = out_tx.send(response).await;
             }
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": tool_definitions() }
-            }),
+            "ping" => {
+                let _ = out_tx
+                    .send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            "tools/list" => {
+                let _ = out_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": tool_definitions() }
+                    }))
+                    .await;
+            }
             "tools/call" => {
-                let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let tool_name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let meta = params.get("_meta");
-                let progress_token = meta.and_then(|m| m.get("progressToken")).cloned();
+                let meta = params.get("_meta").cloned();
+                let progress_token = meta.as_ref().and_then(|m| m.get("progressToken")).cloned();
                 if tool_name == "start_session" {
-                    inject_implicit_caller_id(&mut args, meta);
+                    inject_implicit_caller_id(&mut args, meta.as_ref());
                 }
-                match dispatch_tool_with_transfers(
-                    &client,
-                    &transfers,
-                    Some(out_tx.clone()),
-                    progress_token,
-                    tool_name,
-                    args,
-                )
-                .await
-                {
-                    Ok(val) => {
-                        let text = serde_json::to_string_pretty(&val).unwrap_or_default();
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": text }],
-                                "isError": false
-                            }
-                        })
-                    }
-                    Err(rpc_err) => {
-                        let text = serde_json::to_string_pretty(&rpc_err)
-                            .unwrap_or_else(|_| rpc_err.to_string());
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": text }],
-                                "isError": true
-                            }
-                        })
-                    }
-                }
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {method}") }
-            }),
-        };
 
-        let _ = out_tx.send(response).await;
+                let client_c = client.clone();
+                let transfers_c = transfers.clone();
+                let out_tx_c = out_tx.clone();
+                let in_flight_c = in_flight.clone();
+                let id_key = id.to_string();
+                let id_key_c = id_key.clone();
+
+                // Hold the map lock across spawn+insert so a fast tool cannot remove before insert.
+                let mut map = in_flight.lock().await;
+                let handle = tokio::spawn(async move {
+                    let response = match dispatch_tool_with_transfers(
+                        &client_c,
+                        &transfers_c,
+                        Some(out_tx_c.clone()),
+                        progress_token,
+                        &tool_name,
+                        args,
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false
+                                }
+                            })
+                        }
+                        Err(rpc_err) => {
+                            let text = serde_json::to_string_pretty(&rpc_err)
+                                .unwrap_or_else(|_| rpc_err.to_string());
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": true
+                                }
+                            })
+                        }
+                    };
+                    in_flight_c.lock().await.remove(&id_key_c);
+                    let _ = out_tx_c.send(response).await;
+                });
+                map.insert(id_key, handle.abort_handle());
+            }
+            _ => {
+                let _ = out_tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("method not found: {method}") }
+                    }))
+                    .await;
+            }
+        }
     }
 
+    // Abort any remaining in-flight tool calls on stdin EOF so stdout closes cleanly.
+    for (_, handle) in in_flight.lock().await.drain() {
+        handle.abort();
+    }
     drop(out_tx);
     let _ = writer.await;
     Ok(())
@@ -207,6 +257,7 @@ pub async fn dispatch_tool_with_transfers(
             };
             client.call_rpc("session.manage_task", args, timeout).await
         }
+        "wait_task" => wait_for_task(client, args, notify_tx, progress_token).await,
         "read_file" => client.call_rpc("session.read_file", args, default_timeout).await,
         "write_file" => client.call_rpc("session.write_file", args, default_timeout).await,
         "edit_file" => client.call_rpc("session.edit_file", args, default_timeout).await,
@@ -265,6 +316,14 @@ pub async fn dispatch_tool_with_transfers(
                 .manage(action, transfer_id, wait_ms, notify_tx, progress_token)
                 .await
         }
+        "wait_transfer" => {
+            let transfer_id = req_str(&args, "transfer_id")?;
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+            let snap = transfers
+                .wait_until_done(transfer_id, timeout_ms, notify_tx, progress_token)
+                .await?;
+            Ok(serde_json::to_value(snap).unwrap())
+        }
         "git_sync_push" => {
             let session_id = req_str(&args, "session_id")?;
             let local_repo_path = req_str(&args, "local_repo_path")?;
@@ -306,6 +365,206 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, RpcError> {
     args.get(key)
         .and_then(|v| v.as_str())
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, format!("missing required '{key}'")))
+}
+
+fn is_terminal_wait_error(code: &ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::SessionNotFound
+            | ErrorCode::SessionPurged
+            | ErrorCode::WorkerNotFound
+            | ErrorCode::InvalidParams
+            | ErrorCode::Unauthorized
+            | ErrorCode::IncompatibleProtocol
+            | ErrorCode::UnsupportedOperation
+    )
+}
+
+async fn emit_wait_progress(
+    notify_tx: &Option<mpsc::Sender<Value>>,
+    progress_token: &Option<Value>,
+    elapsed_s: u64,
+    message: String,
+) {
+    if let (Some(tx), Some(tok)) = (notify_tx, progress_token) {
+        let _ = tx
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": tok,
+                    "progress": elapsed_s,
+                    "message": message
+                }
+            }))
+            .await;
+    }
+}
+
+async fn wait_for_task(
+    client: &Arc<HubClient>,
+    args: Value,
+    notify_tx: Option<mpsc::Sender<Value>>,
+    progress_token: Option<Value>,
+) -> Result<Value, RpcError> {
+    let session_id = req_str(&args, "session_id")?.to_string();
+    let task_id = req_str(&args, "task_id")?.to_string();
+    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    let tail_bytes = args.get("tail_bytes").and_then(|v| v.as_u64()).unwrap_or(8192);
+    let offline_grace_ms = args
+        .get("offline_grace_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_OFFLINE_GRACE_MS);
+
+    let started = Instant::now();
+    let deadline = if timeout_ms > 0 {
+        Some(started + Duration::from_millis(timeout_ms))
+    } else {
+        None
+    };
+
+    let mut offline_since: Option<Instant> = None;
+    let mut backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+    let mut reconnect_count: u64 = 0;
+
+    loop {
+        let chunk_wait_ms = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    1
+                } else {
+                    let rem = (dl - now).as_millis() as u64;
+                    WAIT_TASK_CHUNK_MS.min(rem.max(1))
+                }
+            }
+            None => WAIT_TASK_CHUNK_MS,
+        };
+
+        let rpc_params = json!({
+            "session_id": session_id,
+            "action": "wait",
+            "task_id": task_id,
+            "wait_ms": chunk_wait_ms,
+            "tail_bytes": tail_bytes,
+        });
+        let rpc_timeout = Duration::from_millis(chunk_wait_ms + 45_000);
+
+        match client
+            .call_rpc("session.manage_task", rpc_params, rpc_timeout)
+            .await
+        {
+            Ok(mut val) => {
+                offline_since = None;
+                backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+
+                let status = val
+                    .get("task")
+                    .and_then(|t| t.get("status"))
+                    .and_then(|s| s.as_str());
+
+                let finished = status != Some("running");
+                let timed_out = deadline.is_some_and(|dl| Instant::now() >= dl);
+
+                if finished || timed_out {
+                    if let Some(obj) = val.as_object_mut() {
+                        let elapsed = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+                        obj.insert("elapsed_wait_seconds".to_string(), json!(elapsed));
+                        if reconnect_count > 0 {
+                            obj.insert("reconnect_count".to_string(), json!(reconnect_count));
+                        }
+                        if !finished && timed_out {
+                            obj.insert("wait_timed_out".to_string(), json!(true));
+                        }
+                    }
+                    return Ok(val);
+                }
+
+                let elapsed_s = started.elapsed().as_secs();
+                emit_wait_progress(
+                    &notify_tx,
+                    &progress_token,
+                    elapsed_s,
+                    format!("{task_id} still running ({elapsed_s}s elapsed)"),
+                )
+                .await;
+            }
+            Err(err) => {
+                if is_terminal_wait_error(&err.code) {
+                    if err.code == ErrorCode::InvalidParams
+                        && err.message.contains("not found")
+                    {
+                        return Err(RpcError::new(
+                            ErrorCode::InvalidParams,
+                            format!(
+                                "{} (the worker may have restarted or crashed, or the task_id is invalid)",
+                                err.message
+                            ),
+                        ));
+                    }
+                    return Err(err);
+                }
+
+                let first_offline = *offline_since.get_or_insert_with(Instant::now);
+                reconnect_count += 1;
+                let offline_elapsed = first_offline.elapsed();
+
+                if offline_elapsed >= Duration::from_millis(offline_grace_ms) {
+                    return Err(RpcError::new(
+                        err.code,
+                        format!(
+                            "wait_task gave up after {:.1}s offline ({reconnect_count} retries): {}",
+                            offline_elapsed.as_secs_f64(),
+                            err.message
+                        ),
+                    ));
+                }
+
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        return Err(RpcError::new(
+                            ErrorCode::Timeout,
+                            format!(
+                                "wait_task timed out after {timeout_ms}ms while reconnecting: {}",
+                                err.message
+                            ),
+                        ));
+                    }
+                }
+
+                warn!(
+                    session_id = %session_id,
+                    task_id = %task_id,
+                    retry = reconnect_count,
+                    error = %err,
+                    "wait_task transient disconnect; reconnecting"
+                );
+                let elapsed_s = started.elapsed().as_secs();
+                emit_wait_progress(
+                    &notify_tx,
+                    &progress_token,
+                    elapsed_s,
+                    format!(
+                        "{task_id} waiting for hub/worker reconnect (retry {reconnect_count}, {:.0}s offline)",
+                        offline_elapsed.as_secs_f64()
+                    ),
+                )
+                .await;
+
+                let mut sleep_dur = Duration::from_millis(backoff_ms);
+                let grace_rem = Duration::from_millis(offline_grace_ms).saturating_sub(offline_elapsed);
+                sleep_dur = sleep_dur.min(grace_rem);
+                if let Some(dl) = deadline {
+                    let dl_rem = dl.saturating_duration_since(Instant::now());
+                    sleep_dur = sleep_dur.min(dl_rem);
+                }
+                if !sleep_dur.is_zero() {
+                    tokio::time::sleep(sleep_dur).await;
+                }
+                backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+            }
+        }
+    }
 }
 
 /// Automatically fill `caller_id` on `start_session` if the caller did not pass one explicitly:
@@ -436,7 +695,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "run_command",
-            "description": "Execute a shell command in the session. Working directory (cd) and environment variables (export/source) persist across calls—export shared env vars once instead of repeating them on every call. Long commands automatically move to background tasks after wait_ms (use manage_task with action='wait' rather than polling 'status'). For reading, listing, or searching remote files, prefer read_file, list_dir, find_files, and grep instead of single-purpose cat/sed/head/ls/find/grep commands.",
+            "description": "Execute a shell command in the session. Working directory (cd) and environment variables (export/source) persist across calls—export shared env vars once instead of repeating them on every call. Long commands automatically move to background tasks after wait_ms—call wait_task(session_id, task_id) to wait for completion instead of polling manage_task(action='status') or setting long timers. For reading, listing, or searching remote files, prefer read_file, list_dir, find_files, and grep instead of single-purpose cat/sed/head/ls/find/grep commands.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "command"],
@@ -451,7 +710,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "manage_task",
-            "description": "List, check status/logs, wait for completion, send stdin input to, or kill background tasks running inside a session. Prefer action='wait' with wait_ms over polling action='status' repeatedly.",
+            "description": "List, inspect status/logs, wait briefly, send stdin input to, or kill background tasks running inside a session. For waiting until a long-running task completes, prefer wait_task over polling action='status'.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "action"],
@@ -462,6 +721,21 @@ pub fn tool_definitions() -> Value {
                     "input": { "type": "string" },
                     "tail_bytes": { "type": "integer" },
                     "wait_ms": { "type": "integer", "description": "For action='wait': milliseconds to wait for task exit before returning (default 30000, max 300000)." }
+                }
+            }
+        },
+        {
+            "name": "wait_task",
+            "description": "Wait until a background remote command finishes and return its exit code and tail output. Automatically reconnects across transient Hub/Worker WebSocket disconnects (up to offline_grace_ms) and fails fast if the task disappears (e.g., worker restart). Designed to be configured with background='always' in harnesses that support backgrounded MCP tools so the agent wakes reactively on completion with zero polling.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "task_id"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "description": "Optional maximum wait time in ms (0 or omitted = wait until the task finishes)." },
+                    "tail_bytes": { "type": "integer", "description": "Maximum bytes of task log tail to return on completion (default 8192)." },
+                    "offline_grace_ms": { "type": "integer", "description": "Milliseconds to keep retrying if Hub or Worker disconnects before giving up (default 300000 = 5 minutes)." }
                 }
             }
         },
@@ -595,7 +869,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "manage_transfer",
-            "description": "List, inspect progress (bytes, percent, MiB/s, ETA), wait for completion, or cancel background put_file / fetch_file transfers.",
+            "description": "List, inspect progress (bytes, percent, MiB/s, ETA), wait briefly, or cancel background put_file / fetch_file transfers. For waiting until a large transfer completes, prefer wait_transfer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -603,6 +877,18 @@ pub fn tool_definitions() -> Value {
                     "action": { "type": "string", "enum": ["list", "status", "wait", "cancel"] },
                     "transfer_id": { "type": "string" },
                     "wait_ms": { "type": "integer", "description": "For action=wait: milliseconds to wait for completion (default 30000, max 300000)." }
+                }
+            }
+        },
+        {
+            "name": "wait_transfer",
+            "description": "Wait until a background put_file or fetch_file transfer completes (or fails/cancels) and return its final TransferSnapshot (bytes, rate, sha256). Designed to be configured with background='always' in harnesses that support backgrounded MCP tools.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["transfer_id"],
+                "properties": {
+                    "transfer_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "description": "Optional maximum wait time in ms (0 or omitted = wait until the transfer finishes)." }
                 }
             }
         },
