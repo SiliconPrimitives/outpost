@@ -45,14 +45,14 @@ pub fn bare_repo_path(data_dir: &Path, repo_key: &str) -> PathBuf {
         .join(format!("{}.git", sanitize_name(repo_key)))
 }
 
-pub fn session_worktree_path(session_dir: &Path, repo_name: &str) -> PathBuf {
-    session_dir.join("repos").join(sanitize_name(repo_name))
+pub fn worktree_path(repo_base_dir: &Path, repo_name: &str) -> PathBuf {
+    repo_base_dir.join("repos").join(sanitize_name(repo_name))
 }
 
-/// Inspect existing bare repo refs and session worktree status on the worker.
+/// Inspect existing bare repo refs and worktree status on the worker.
 pub fn get_git_refs(
     data_dir: &Path,
-    session_dir: &Path,
+    repo_base_dir: &Path,
     last_synced_tree: Option<String>,
     params: &GitRefsParams,
 ) -> Result<GitRefsResult, RpcError> {
@@ -73,7 +73,7 @@ pub fn get_git_refs(
             }
         }
     }
-    let wt = session_worktree_path(session_dir, &params.repo_name);
+    let wt = worktree_path(repo_base_dir, &params.repo_name);
     Ok(GitRefsResult {
         has_bare_repo,
         known_commits,
@@ -83,7 +83,8 @@ pub fn get_git_refs(
     })
 }
 
-/// Check if an existing session worktree has uncommitted drift relative to `last_synced_tree`.
+/// Check if an existing worktree has uncommitted drift relative to `last_synced_tree`
+/// (falling back to the worktree's current `HEAD^{tree}` when reusing a named workspace).
 pub fn check_worktree_drift(
     worktree_dir: &Path,
     last_synced_tree: Option<&str>,
@@ -91,7 +92,16 @@ pub fn check_worktree_drift(
     if !worktree_dir.exists() {
         return Ok(Vec::new());
     }
-    let Some(base_tree) = last_synced_tree else {
+    let owned_head_tree;
+    let base_tree = if let Some(t) = last_synced_tree {
+        t
+    } else if let Ok(out) = run_git(Some(worktree_dir), &["rev-parse", "HEAD^{tree}"], &[]) {
+        owned_head_tree = String::from_utf8_lossy(&out).trim().to_string();
+        if owned_head_tree.is_empty() {
+            return Ok(Vec::new());
+        }
+        owned_head_tree.as_str()
+    } else {
         return Ok(Vec::new());
     };
     let tmp_idx = tempfile::NamedTempFile::new()
@@ -124,7 +134,7 @@ pub fn check_worktree_drift(
 /// unchanged file `mtime`s.
 pub fn apply_git_bundle(
     data_dir: &Path,
-    session_dir: &Path,
+    repo_base_dir: &Path,
     session_id: &str,
     repo_key: &str,
     repo_name: &str,
@@ -141,7 +151,7 @@ pub fn apply_git_bundle(
         run_git(None, &["init", "--bare", &bare.to_string_lossy()], &[])?;
     }
 
-    let wt = session_worktree_path(session_dir, repo_name);
+    let wt = worktree_path(repo_base_dir, repo_name);
     if wt.exists() && !force {
         let dirty = check_worktree_drift(&wt, last_synced_tree)?;
         if !dirty.is_empty() {

@@ -407,12 +407,26 @@ async fn handle_client_rpc(
             let timeout = if method == "session.run_command" {
                 let wait_ms = params.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
                 Duration::from_millis(wait_ms.saturating_add(30_000))
+            } else if method == "session.manage_task"
+                && params.get("action").and_then(|v| v.as_str()) == Some("wait")
+            {
+                let wait_ms = params.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
+                Duration::from_millis(wait_ms.min(300_000).saturating_add(30_000))
             } else {
                 Duration::from_secs(60)
             };
-            let mut val = state
+            let mut val = match state
                 .call_worker(&worker_id, &worker_method, params, timeout)
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if e.code == ErrorCode::SessionNotFound {
+                        state.release_missing_session(&session_id).await;
+                    }
+                    return Err(e);
+                }
+            };
             let new_cwd = val.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
             let active_tasks = val
                 .get("active_tasks")
@@ -435,9 +449,18 @@ async fn handle_client_rpc(
                 .ensure_session_active(&session_id, client_conn_id, None)
                 .await?;
             let worker_method = method.replacen("session.", "worker.", 1);
-            let mut val = state
+            let mut val = match state
                 .call_worker(&worker_id, &worker_method, params, Duration::from_secs(30))
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if e.code == ErrorCode::SessionNotFound {
+                        state.release_missing_session(&session_id).await;
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(stream_id_str) = val.get("stream_id").and_then(|v| v.as_str()) {
                 if let Ok(stream_id) = Uuid::parse_str(stream_id_str) {
                     let worker_tx = {
@@ -518,7 +541,15 @@ async fn handle_client_rpc(
                 .call_worker(&worker_id, &worker_method, params, Duration::from_secs(3600))
                 .await;
             state.remove_stream_route(&stream_id).await;
-            let mut val = res?;
+            let mut val = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    if e.code == ErrorCode::SessionNotFound {
+                        state.release_missing_session(&session_id).await;
+                    }
+                    return Err(e);
+                }
+            };
             state
                 .update_session_after_exec(&session_id, None, None, None)
                 .await;

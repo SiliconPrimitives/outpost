@@ -247,6 +247,7 @@ pub struct RunCommandResult {
 pub enum TaskAction {
     List,
     Status,
+    Wait,
     SendInput,
     Kill,
 }
@@ -261,6 +262,8 @@ pub struct ManageTaskParams {
     pub input: Option<String>,
     #[serde(default)]
     pub tail_bytes: Option<usize>,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

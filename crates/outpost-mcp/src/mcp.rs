@@ -91,7 +91,7 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                             "name": "outpost",
                             "version": APP_VERSION
                         },
-                        "instructions": "OUTPOST WORKFLOW: Open ONE session per target hardware worker with start_session (passing your Conversation/Session ID as caller_id if available) and REUSE that session_id throughout the conversation for all commands, builds, tests, file edits, transfers, and git_sync_push/git_sync_pull calls. Calling start_session with the same caller_id automatically resumes your existing session (preserving cwd, env, git worktrees, and build caches even across restarts or /compact). Idle sessions automatically suspend to release the machine lock; end_session suspends by default (pass purge=true only when you want to permanently delete the remote workspace)."
+                        "instructions": "OUTPOST WORKFLOW: (1) Open ONE session per target hardware worker with start_session (passing your Conversation/Session ID as caller_id if available) and REUSE that session_id throughout the conversation; calling start_session with the same caller_id automatically resumes your existing warm session across restarts or /compact, and end_session suspends by default (pass purge=true only to delete the workspace). (2) Prefer Outpost's structured file/search tools (read_file, list_dir, find_files, grep, edit_file, write_file) over single-purpose cat/sed/head/ls/find/grep shell commands—they resolve paths relative to session cwd, include line numbers, handle truncation cleanly, and respect .gitignore. (3) Export repeated env vars once in the session instead of prefixing every run_command. (4) For background commands, prefer manage_task(action='wait', wait_ms=...) over polling action='status' in a loop."
                     }
                 })
             }
@@ -198,7 +198,15 @@ pub async fn dispatch_tool_with_transfers(
                 )
                 .await
         }
-        "manage_task" => client.call_rpc("session.manage_task", args, default_timeout).await,
+        "manage_task" => {
+            let timeout = if args.get("action").and_then(|v| v.as_str()) == Some("wait") {
+                let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
+                Duration::from_millis(wait_ms.min(300_000) + 45_000)
+            } else {
+                default_timeout
+            };
+            client.call_rpc("session.manage_task", args, timeout).await
+        }
         "read_file" => client.call_rpc("session.read_file", args, default_timeout).await,
         "write_file" => client.call_rpc("session.write_file", args, default_timeout).await,
         "edit_file" => client.call_rpc("session.edit_file", args, default_timeout).await,
@@ -428,7 +436,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "run_command",
-            "description": "Execute a shell command in the session. Working directory (cd) and environment variables (export/source) persist across calls. Long commands automatically move to background tasks after wait_ms.",
+            "description": "Execute a shell command in the session. Working directory (cd) and environment variables (export/source) persist across calls—export shared env vars once instead of repeating them on every call. Long commands automatically move to background tasks after wait_ms (use manage_task with action='wait' rather than polling 'status'). For reading, listing, or searching remote files, prefer read_file, list_dir, find_files, and grep instead of single-purpose cat/sed/head/ls/find/grep commands.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "command"],
@@ -443,16 +451,17 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "manage_task",
-            "description": "List, check status/logs, send stdin input to, or kill background tasks running inside a session.",
+            "description": "List, check status/logs, wait for completion, send stdin input to, or kill background tasks running inside a session. Prefer action='wait' with wait_ms over polling action='status' repeatedly.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "action"],
                 "properties": {
                     "session_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["list", "status", "send_input", "kill"] },
+                    "action": { "type": "string", "enum": ["list", "status", "wait", "send_input", "kill"] },
                     "task_id": { "type": "string" },
                     "input": { "type": "string" },
-                    "tail_bytes": { "type": "integer" }
+                    "tail_bytes": { "type": "integer" },
+                    "wait_ms": { "type": "integer", "description": "For action='wait': milliseconds to wait for task exit before returning (default 30000, max 300000)." }
                 }
             }
         },

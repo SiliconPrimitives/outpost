@@ -734,6 +734,151 @@ async fn test_e2e_caller_id_auto_resume_and_suspend_by_default() {
     assert_ne!(s3.session_id, s1.session_id);
 }
 
+#[tokio::test]
+async fn test_e2e_worker_restart_rehydration_named_workspace_repos_and_task_wait() {
+    let (ws_base, _http_base, _state) = spawn_hub(HubConfig::default()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let w_data = tmp.path().join("worker-persist");
+
+    // Spawn worker #1 with an abortable handle so we can simulate a worker restart
+    let mut cfg1 = WorkerConfig {
+        worker_id: "w-persist".to_string(),
+        hub_url: format!("{ws_base}/ws/worker"),
+        data_dir: w_data.clone(),
+        ..Default::default()
+    };
+    cfg1.traits.tags.insert("persist".into());
+    let rt1 = WorkerRuntime::new(cfg1.clone());
+    let w1_handle = tokio::spawn(async move {
+        let _ = outpost_worker::run_worker_once(rt1).await;
+    });
+
+    let client = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "test-persist".into(),
+    });
+    client.connect().await.unwrap();
+    wait_for_worker(&client, "w-persist").await;
+
+    // 1. Named workspace + git_sync_push -> repo lives under workspaces/spasm-ws/repos/demo!
+    let s1: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "start_session",
+            json!({ "worker_id": "w-persist", "workspace": "spasm-ws" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let local_repo = tmp.path().join("demo");
+    std::fs::create_dir_all(&local_repo).unwrap();
+    run_git_cmd(&local_repo, &["init", "-b", "main"]);
+    run_git_cmd(&local_repo, &["config", "user.email", "dev@example.com"]);
+    run_git_cmd(&local_repo, &["config", "user.name", "Dev"]);
+    std::fs::write(local_repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(local_repo.join("lib.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
+    run_git_cmd(&local_repo, &["add", "."]);
+    run_git_cmd(&local_repo, &["commit", "-m", "init"]);
+
+    let push1: GitSyncPushCommitResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "git_sync_push",
+            json!({ "session_id": s1.session_id, "local_repo_path": local_repo.to_string_lossy() }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        push1.remote_repo_path.contains("workspaces/spasm-ws/repos/demo"),
+        "expected named workspace repo path, got {}",
+        push1.remote_repo_path
+    );
+
+    // Create a gitignored build cache inside the named workspace repo + set cwd & env
+    let build_cache = std::path::PathBuf::from(&push1.remote_repo_path).join("target/cached.o");
+    std::fs::create_dir_all(build_cache.parent().unwrap()).unwrap();
+    std::fs::write(&build_cache, "warm-build").unwrap();
+
+    dispatch_tool(
+        &client,
+        "run_command",
+        json!({
+            "session_id": s1.session_id,
+            "command": format!("cd {} && export MY_FLAG=retained", push1.remote_repo_path)
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 2. Test manage_task(action="wait") wakes immediately on background command completion
+    let bg: RunCommandResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "run_command",
+            json!({ "session_id": s1.session_id, "command": "sleep 0.4; echo task_waited_ok", "wait_ms": 50 }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bg.status, "running");
+    let waited: ManageTaskResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "manage_task",
+            json!({
+                "session_id": s1.session_id,
+                "action": "wait",
+                "task_id": bg.task_id.unwrap(),
+                "wait_ms": 10000
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(waited.task.as_ref().unwrap().status, "completed");
+    assert_eq!(waited.task.as_ref().unwrap().exit_code, Some(0));
+    assert!(waited.output.unwrap_or_default().contains("task_waited_ok"));
+
+    // 3. Simulate worker restart (abort worker #1, start fresh worker #2 with empty RAM & same data_dir)
+    w1_handle.abort();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rt2 = WorkerRuntime::new(cfg1);
+    tokio::spawn(async move {
+        let _ = outpost_worker::run_worker_once(rt2).await;
+    });
+    wait_for_worker(&client, "w-persist").await;
+
+    // Session s1 must seamlessly rehydrate from state.json with cwd & env intact!
+    let after_restart: RunCommandResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "run_command",
+            json!({ "session_id": s1.session_id, "command": "printf '%s|%s' \"$PWD\" \"$MY_FLAG\"" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(after_restart.stdout.contains("workspaces/spasm-ws/repos/demo|retained"));
+
+    // 4. Even after purging s1, the named workspace repo + build cache remain warm for a new session!
+    dispatch_tool(
+        &client,
+        "end_session",
+        json!({ "session_id": s1.session_id, "purge": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&build_cache).unwrap(), "warm-build");
+}
+
 fn run_git_cmd(dir: &std::path::Path, args: &[&str]) {
     let st = Command::new("git")
         .current_dir(dir)

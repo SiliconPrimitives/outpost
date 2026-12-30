@@ -1050,6 +1050,32 @@ impl HubState {
         })
     }
 
+    /// Force-release a zombie session lock locally on the Hub when a worker reports
+    /// `SESSION_NOT_FOUND` (e.g. session directory was deleted externally).
+    pub async fn release_missing_session(&self, session_id: &str) {
+        let mut inner = self.inner.lock().await;
+        let worker_id = if let Some(s) = inner.sessions.get_mut(session_id) {
+            s.state = SessionState::Purged;
+            s.active_tasks = 0;
+            s.active_transfers = 0;
+            Some(s.worker_id.clone())
+        } else {
+            None
+        };
+        if let Some(wid) = worker_id {
+            if let Some(w) = inner.workers.get_mut(&wid) {
+                if w.active_session_id.as_deref() == Some(session_id) {
+                    w.active_session_id = None;
+                    if w.status == WorkerStatus::OnlineBusy {
+                        w.status = WorkerStatus::OnlineIdle;
+                    }
+                }
+            }
+        }
+        Self::dispatch_queue_locked(&mut inner);
+        warn!(session_id = %session_id, "released zombie session after worker reported SESSION_NOT_FOUND");
+    }
+
     pub async fn session_status(&self, session_id: &str) -> Result<SessionSummary, RpcError> {
         let inner = self.inner.lock().await;
         let Some(s) = inner.sessions.get(session_id) else {

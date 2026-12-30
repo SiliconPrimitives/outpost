@@ -178,13 +178,24 @@ pub async fn run_worker_once(runtime: Arc<WorkerRuntime>) -> Result<()> {
         }
     });
 
+    let rt_reap = runtime.clone();
+    let stream_reaper = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            rt_reap.reap_stale_streams().await;
+        }
+    });
+
     while let Some(frame_res) = ws_rx.next().await {
         let frame = match frame_res {
             Ok(f) => f,
             Err(e) => {
+                stream_reaper.abort();
                 hb_task.abort();
                 writer.abort();
                 runtime.set_ws_tx(None).await;
+                runtime.cleanup_all_streams().await;
                 return Err(e.into());
             }
         };
@@ -217,9 +228,11 @@ pub async fn run_worker_once(runtime: Arc<WorkerRuntime>) -> Result<()> {
         }
     }
 
+    stream_reaper.abort();
     hb_task.abort();
     writer.abort();
     runtime.set_ws_tx(None).await;
+    runtime.cleanup_all_streams().await;
     Ok(())
 }
 
@@ -319,13 +332,7 @@ async fn dispatch_worker_rpc(
 }
 
 async fn session_cwd(rt: &Arc<WorkerRuntime>, session_id: &str) -> Result<std::path::PathBuf, RpcError> {
-    let sessions = rt.sessions.lock().await;
-    let sess = sessions.get(session_id).ok_or_else(|| {
-        RpcError::new(
-            ErrorCode::SessionNotFound,
-            format!("session '{session_id}' not found on worker"),
-        )
-    })?;
+    let sess = rt.get_session(session_id).await?;
     let cwd = sess.lock().await.cwd.clone();
     Ok(cwd)
 }

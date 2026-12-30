@@ -4,6 +4,7 @@ use crate::git_sync;
 use crate::platform;
 use chrono::{DateTime, Utc};
 use outpost_protocol::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -14,12 +15,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 const MAX_INLINE_OUTPUT_BYTES: usize = 32 * 1024;
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const STALE_STREAM_REAP_AGE: Duration = Duration::from_secs(120);
 const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
 
 pub enum BinItem {
@@ -43,12 +45,26 @@ pub struct TaskHandle {
     pub log_path: PathBuf,
     pub started_at: DateTime<Utc>,
     pub stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    pub done_notify: Arc<Notify>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSessionState {
+    session_id: String,
+    workspace_dir: PathBuf,
+    #[serde(default)]
+    is_named_workspace: bool,
+    cwd: PathBuf,
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    synced_repos: HashMap<String, (String, String)>,
 }
 
 pub struct WorkerSession {
     pub session_id: String,
     pub session_dir: PathBuf,
     pub workspace_dir: PathBuf,
+    pub is_named_workspace: bool,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub tasks: HashMap<String, Arc<Mutex<TaskHandle>>>,
@@ -57,6 +73,33 @@ pub struct WorkerSession {
 }
 
 impl WorkerSession {
+    pub fn repo_base_dir(&self) -> &Path {
+        if self.is_named_workspace {
+            &self.workspace_dir
+        } else {
+            &self.session_dir
+        }
+    }
+
+    pub fn save_state(&self) {
+        let state = PersistedSessionState {
+            session_id: self.session_id.clone(),
+            workspace_dir: self.workspace_dir.clone(),
+            is_named_workspace: self.is_named_workspace,
+            cwd: self.cwd.clone(),
+            env: self.env.clone(),
+            synced_repos: self.synced_repos.clone(),
+        };
+        let state_path = self.session_dir.join("state.json");
+        if let Ok(bytes) = serde_json::to_vec(&state) {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&self.session_dir) {
+                if tmp.write_all(&bytes).is_ok() {
+                    let _ = tmp.persist(&state_path);
+                }
+            }
+        }
+    }
+
     pub async fn active_task_count(&self) -> usize {
         let mut count = 0;
         for t in self.tasks.values() {
@@ -156,14 +199,97 @@ impl WorkerRuntime {
         Ok(())
     }
 
-    async fn get_session(&self, session_id: &str) -> Result<Arc<Mutex<WorkerSession>>, RpcError> {
-        let sessions = self.sessions.lock().await;
-        sessions.get(session_id).cloned().ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::SessionNotFound,
-                format!("worker has no session '{session_id}'"),
-            )
-        })
+    pub async fn get_session(&self, session_id: &str) -> Result<Arc<Mutex<WorkerSession>>, RpcError> {
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(s) = sessions.get(session_id) {
+                return Ok(s.clone());
+            }
+        }
+
+        // Rehydrate persisted session state after a worker restart
+        let session_dir = self.config.data_dir.join("sessions").join(session_id);
+        let state_path = session_dir.join("state.json");
+        if state_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&state_path) {
+                if let Ok(persisted) = serde_json::from_str::<PersistedSessionState>(&raw) {
+                    let _ = fs::create_dir_all(session_dir.join("logs"));
+                    let _ = fs::create_dir_all(&persisted.workspace_dir);
+                    let cwd = if persisted.cwd.exists() {
+                        persisted.cwd
+                    } else {
+                        persisted.workspace_dir.clone()
+                    };
+                    let restored = Arc::new(Mutex::new(WorkerSession {
+                        session_id: persisted.session_id,
+                        session_dir,
+                        workspace_dir: persisted.workspace_dir,
+                        is_named_workspace: persisted.is_named_workspace,
+                        cwd,
+                        env: persisted.env,
+                        tasks: HashMap::new(),
+                        synced_repos: persisted.synced_repos,
+                    }));
+                    let mut sessions = self.sessions.lock().await;
+                    let entry = sessions
+                        .entry(session_id.to_string())
+                        .or_insert_with(|| restored.clone())
+                        .clone();
+                    return Ok(entry);
+                }
+            }
+        }
+
+        Err(RpcError::new(
+            ErrorCode::SessionNotFound,
+            format!("worker has no session '{session_id}'"),
+        ))
+    }
+
+    /// Reap abandoned incoming upload streams whose temp files would otherwise leak on disk.
+    pub async fn reap_stale_streams(&self) {
+        let mut removed = Vec::new();
+        {
+            let mut streams = self.incoming_streams.lock().await;
+            let stale_ids: Vec<Uuid> = streams
+                .iter()
+                .filter(|(_, st)| st.last_activity.elapsed() > STALE_STREAM_REAP_AGE)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stale_ids {
+                if let Some(st) = streams.remove(&id) {
+                    removed.push(st);
+                }
+            }
+        }
+        for mut st in removed {
+            if let Some(tx) = st.eof_notify.take() {
+                let _ = tx.send(Err(RpcError::new(
+                    ErrorCode::Timeout,
+                    "abandoned upload stream reaped",
+                )));
+            }
+            drop(st.file);
+            let _ = fs::remove_file(&st.temp_path);
+        }
+    }
+
+    /// Clean up all unfinished incoming upload streams when the worker WebSocket disconnects.
+    pub async fn cleanup_all_streams(&self) {
+        let drained: Vec<IncomingStream> = {
+            let mut streams = self.incoming_streams.lock().await;
+            streams.drain().map(|(_, v)| v).collect()
+        };
+        for mut st in drained {
+            if let Some(tx) = st.eof_notify.take() {
+                let _ = tx.send(Err(RpcError::new(
+                    ErrorCode::WorkerOffline,
+                    "worker disconnected during upload",
+                )));
+            }
+            drop(st.file);
+            let _ = fs::remove_file(&st.temp_path);
+        }
     }
 
     pub async fn handle_incoming_binary(&self, raw: &[u8]) {
@@ -247,6 +373,7 @@ impl WorkerRuntime {
         fs::create_dir_all(&logs_dir)
             .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
 
+        let is_named_workspace = params.workspace.is_some();
         let workspace_dir = if let Some(ref ws_name) = params.workspace {
             let clean: String = ws_name
                 .chars()
@@ -277,15 +404,18 @@ impl WorkerRuntime {
             env.insert(k.clone(), v.clone());
         }
 
-        let session = Arc::new(Mutex::new(WorkerSession {
+        let ws = WorkerSession {
             session_id: params.session_id.clone(),
             session_dir,
             workspace_dir: workspace_dir.clone(),
+            is_named_workspace,
             cwd: initial_cwd.clone(),
             env,
             tasks: HashMap::new(),
             synced_repos: HashMap::new(),
-        }));
+        };
+        ws.save_state();
+        let session = Arc::new(Mutex::new(ws));
 
         self.sessions
             .lock()
@@ -401,6 +531,7 @@ impl WorkerRuntime {
             }
         });
 
+        let task_done_notify = Arc::new(Notify::new());
         let task_handle = Arc::new(Mutex::new(TaskHandle {
             task_id: task_id.clone(),
             command: params.command.clone(),
@@ -411,6 +542,7 @@ impl WorkerRuntime {
             log_path: log_path.clone(),
             started_at: Utc::now(),
             stdin_tx: Some(stdin_tx),
+            done_notify: task_done_notify.clone(),
         }));
 
         {
@@ -497,6 +629,7 @@ impl WorkerRuntime {
                     if !new_env.is_empty() {
                         s.env = new_env;
                     }
+                    s.save_state();
                 }
                 let _ = fs::remove_file(&state_file_c);
             }
@@ -508,6 +641,7 @@ impl WorkerRuntime {
                 }
                 h.exit_code = status_opt;
                 h.stdin_tx = None;
+                h.done_notify.notify_waiters();
             }
 
             let active = { sess_c.lock().await.active_task_count().await };
@@ -637,6 +771,56 @@ impl WorkerRuntime {
                     session_notice: None,
                 })
             }
+            TaskAction::Wait => {
+                let tid = params.task_id.as_deref().ok_or_else(|| {
+                    RpcError::new(ErrorCode::InvalidParams, "task_id is required for wait")
+                })?;
+                let handle = sess
+                    .tasks
+                    .get(tid)
+                    .cloned()
+                    .ok_or_else(|| {
+                        RpcError::new(ErrorCode::InvalidParams, format!("task '{tid}' not found"))
+                    })?;
+                drop(sess);
+
+                let (is_running, notify) = {
+                    let h = handle.lock().await;
+                    (h.status == "running", h.done_notify.clone())
+                };
+                if is_running {
+                    let wait_ms = params.wait_ms.unwrap_or(30_000).min(300_000);
+                    let notified = notify.notified();
+                    if handle.lock().await.status == "running" {
+                        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+                    }
+                }
+
+                let (task_info, output) = {
+                    let h = handle.lock().await;
+                    let tail_bytes = params.tail_bytes.unwrap_or(16 * 1024);
+                    let output = read_tail(&h.log_path, tail_bytes);
+                    let info = TaskInfo {
+                        task_id: h.task_id.clone(),
+                        command: h.command.clone(),
+                        status: h.status.clone(),
+                        is_daemon: h.is_daemon,
+                        exit_code: h.exit_code,
+                        log_path: h.log_path.to_string_lossy().to_string(),
+                        started_at: h.started_at,
+                    };
+                    (info, output)
+                };
+                let active_after = sess_arc.lock().await.active_task_count().await;
+                Ok(ManageTaskResult {
+                    tasks: None,
+                    task: Some(task_info),
+                    output: Some(output),
+                    message: "ok".to_string(),
+                    active_tasks: active_after,
+                    session_notice: None,
+                })
+            }
             TaskAction::SendInput => {
                 let tid = params.task_id.as_deref().ok_or_else(|| {
                     RpcError::new(ErrorCode::InvalidParams, "task_id is required for send_input")
@@ -676,6 +860,7 @@ impl WorkerRuntime {
                     }
                     h.status = "killed".to_string();
                     h.stdin_tx = None;
+                    h.done_notify.notify_waiters();
                 }
                 let active_after = sess.active_task_count().await;
                 Ok(ManageTaskResult {
@@ -920,14 +1105,14 @@ impl WorkerRuntime {
 
     pub async fn git_refs(&self, params: GitRefsParams) -> Result<GitRefsResult, RpcError> {
         let sess_arc = self.get_session(&params.session_id).await?;
-        let (session_dir, last_tree) = {
+        let (repo_base, last_tree) = {
             let s = sess_arc.lock().await;
             (
-                s.session_dir.clone(),
+                s.repo_base_dir().to_path_buf(),
                 s.synced_repos.get(&params.repo_name).map(|(_, t)| t.clone()),
             )
         };
-        git_sync::get_git_refs(&self.config.data_dir, &session_dir, last_tree, &params)
+        git_sync::get_git_refs(&self.config.data_dir, &repo_base, last_tree, &params)
     }
 
     pub async fn git_sync_push_prepare(
@@ -935,17 +1120,18 @@ impl WorkerRuntime {
         params: GitSyncPushPrepareParams,
     ) -> Result<GitSyncPushPrepareResult, RpcError> {
         let sess_arc = self.get_session(&params.session_id).await?;
-        let (session_dir, last_tree) = {
+        let (session_dir, repo_base, last_tree) = {
             let s = sess_arc.lock().await;
             (
                 s.session_dir.clone(),
+                s.repo_base_dir().to_path_buf(),
                 s.synced_repos.get(&params.repo_name).map(|(_, t)| t.clone()),
             )
         };
 
         // Fail fast before streaming bundle if worktree is dirty and force=false
         if !params.force {
-            let wt = git_sync::session_worktree_path(&session_dir, &params.repo_name);
+            let wt = git_sync::worktree_path(&repo_base, &params.repo_name);
             let dirty = git_sync::check_worktree_drift(&wt, last_tree.as_deref())?;
             if !dirty.is_empty() {
                 return Err(RpcError::with_details(
@@ -1032,17 +1218,17 @@ impl WorkerRuntime {
         }
 
         let sess_arc = self.get_session(&session_id).await?;
-        let (session_dir, last_tree) = {
+        let (repo_base, last_tree) = {
             let s = sess_arc.lock().await;
             (
-                s.session_dir.clone(),
+                s.repo_base_dir().to_path_buf(),
                 s.synced_repos.get(&repo_name).map(|(_, t)| t.clone()),
             )
         };
 
         let wt_res = git_sync::apply_git_bundle(
             &self.config.data_dir,
-            &session_dir,
+            &repo_base,
             &session_id,
             &repo_key,
             &repo_name,
@@ -1059,6 +1245,7 @@ impl WorkerRuntime {
             let mut s = sess_arc.lock().await;
             s.synced_repos
                 .insert(repo_name, (repo_key, snapshot_tree.clone()));
+            s.save_state();
         }
 
         Ok(GitSyncPushCommitResult {
@@ -1074,7 +1261,7 @@ impl WorkerRuntime {
         params: GitSyncPullParams,
     ) -> Result<GitSyncPullResult, RpcError> {
         let sess_arc = self.get_session(&params.session_id).await?;
-        let (session_dir, last_tree) = {
+        let (repo_base, last_tree) = {
             let s = sess_arc.lock().await;
             let Some((_, tree)) = s.synced_repos.get(&params.repo_name) else {
                 return Err(RpcError::new(
@@ -1085,10 +1272,10 @@ impl WorkerRuntime {
                     ),
                 ));
             };
-            (s.session_dir.clone(), tree.clone())
+            (s.repo_base_dir().to_path_buf(), tree.clone())
         };
 
-        let wt = git_sync::session_worktree_path(&session_dir, &params.repo_name);
+        let wt = git_sync::worktree_path(&repo_base, &params.repo_name);
         let (patch_bytes, files_changed, diff_stat) =
             git_sync::generate_worktree_patch(&wt, &last_tree)?;
 
