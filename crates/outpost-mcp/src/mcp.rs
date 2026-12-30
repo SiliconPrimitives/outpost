@@ -91,7 +91,7 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
                             "name": "outpost",
                             "version": APP_VERSION
                         },
-                        "instructions": "OUTPOST WORKFLOW: Open ONE session per target hardware worker with start_session and REUSE that same session_id throughout the entire conversation for all commands, builds, tests, file edits, transfers, and git_sync_push/git_sync_pull calls. Do NOT start and end a new session for each individual task: idle sessions automatically suspend to release the machine lock for other agents and transparently revive on your next tool call with your cwd, env, git worktrees, and build artifacts (target/, build/) intact. Only call end_session when you are completely done with that worker."
+                        "instructions": "OUTPOST WORKFLOW: Open ONE session per target hardware worker with start_session (passing your Conversation/Session ID as caller_id if available) and REUSE that session_id throughout the conversation for all commands, builds, tests, file edits, transfers, and git_sync_push/git_sync_pull calls. Calling start_session with the same caller_id automatically resumes your existing session (preserving cwd, env, git worktrees, and build caches even across restarts or /compact). Idle sessions automatically suspend to release the machine lock; end_session suspends by default (pass purge=true only when you want to permanently delete the remote workspace)."
                     }
                 })
             }
@@ -103,11 +103,12 @@ pub async fn serve_stdio(client: Arc<HubClient>) -> Result<()> {
             }),
             "tools/call" => {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let progress_token = params
-                    .get("_meta")
-                    .and_then(|m| m.get("progressToken"))
-                    .cloned();
+                let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let meta = params.get("_meta");
+                let progress_token = meta.and_then(|m| m.get("progressToken")).cloned();
+                if tool_name == "start_session" {
+                    inject_implicit_caller_id(&mut args, meta);
+                }
                 match dispatch_tool_with_transfers(
                     &client,
                     &transfers,
@@ -299,6 +300,71 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, RpcError> {
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, format!("missing required '{key}'")))
 }
 
+/// Automatically fill `caller_id` on `start_session` if the caller did not pass one explicitly:
+/// 1. Explicit `args.caller_id` (highest priority — e.g. Antigravity Conversation ID)
+/// 2. MCP `_meta` session ID (`ai.opencode/sessionID`, `sessionId`, `session_id`, `conversationId`, `conversation_id`)
+/// 3. `OUTPOST_CALLER_ID` environment variable
+pub fn inject_implicit_caller_id(args: &mut Value, meta: Option<&Value>) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let has_explicit = obj
+        .get("caller_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_explicit {
+        return;
+    }
+
+    if let Some(m) = meta.and_then(|v| v.as_object()) {
+        for key in [
+            "ai.opencode/sessionID",
+            "sessionId",
+            "session_id",
+            "conversationId",
+            "conversation_id",
+        ] {
+            if let Some(id) = m
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("caller_id".to_string(), Value::String(id.to_string()));
+                return;
+            }
+        }
+    }
+
+    if let Ok(env_id) = std::env::var("OUTPOST_CALLER_ID") {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() {
+            obj.insert("caller_id".to_string(), Value::String(trimmed.to_string()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_inject_implicit_caller_id_from_opencode_meta() {
+        let mut args = json!({ "worker_id": "linux-gpu-01" });
+        let meta = json!({ "ai.opencode/sessionID": "ses_abc123" });
+        inject_implicit_caller_id(&mut args, Some(&meta));
+        assert_eq!(args["caller_id"].as_str(), Some("ses_abc123"));
+    }
+
+    #[test]
+    fn test_explicit_caller_id_takes_precedence_over_meta() {
+        let mut args = json!({ "worker_id": "linux-gpu-01", "caller_id": "conv-explicit" });
+        let meta = json!({ "ai.opencode/sessionID": "ses_ignored" });
+        inject_implicit_caller_id(&mut args, Some(&meta));
+        assert_eq!(args["caller_id"].as_str(), Some("conv-explicit"));
+    }
+}
+
 pub fn tool_definitions() -> Value {
     json!([
         {
@@ -320,13 +386,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "start_session",
-            "description": "Acquire an exclusive stateful session on a specific worker or any free worker matching hardware traits. IMPORTANT: Open ONE session per hardware target and REUSE its session_id across all tasks for the entire conversation—do NOT create a new session per task. Idle sessions automatically suspend to free the machine lock and transparently revive on your next tool call with cwd, env, git worktrees, and build caches preserved.",
+            "description": "Acquire or resume a stateful session on a specific worker or any free worker matching hardware traits. Pass your Conversation/Session ID as caller_id (if available in your context) so Outpost automatically resumes your existing warm session, worktree, and build caches across tasks, restarts, or compaction. Reuse the returned session_id across tool calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "worker_id": { "type": "string", "description": "Specific worker ID to lock (omit to select by traits)." },
                     "match": { "type": "object", "additionalProperties": { "type": "string" } },
                     "tags": { "type": "array", "items": { "type": "string" } },
+                    "caller_id": { "type": "string", "description": "Your current Conversation/Session ID from system context (e.g. Conversation ID UUID), or a stable key like '<repo>:<branch>' if your harness does not expose one. Used to automatically resume your existing session on this worker." },
+                    "force_new": { "type": "boolean", "description": "Force creating a brand-new session even if an existing session for caller_id exists." },
                     "workspace": { "type": "string", "description": "Optional persistent named workspace to reuse across sessions." },
                     "cwd": { "type": "string", "description": "Optional initial working directory." },
                     "idle_lock_ttl_s": { "type": "integer", "description": "Seconds of idle (with no running tasks) before suspending and freeing the machine lock." },
@@ -348,11 +416,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "end_session",
-            "description": "Permanently end a session, terminating tasks, releasing the worker lock, and purging its isolated workdir, git worktrees, and build artifacts. IMPORTANT: Only call this when you are completely finished with this hardware target for the conversation—do NOT call end_session between tasks (idle sessions automatically suspend and release the lock without losing your workspace).",
+            "description": "Release the worker lock for a session. By default (purge=false) this suspends the session—freeing the machine immediately for other agents while preserving its cwd, git worktree, and build cache for instant resume (until 24h TTL). Pass purge=true only when you want to permanently delete the session workspace.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
-                "properties": { "session_id": { "type": "string" } }
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "purge": { "type": "boolean", "description": "If true, permanently delete the session's workdir and git worktrees instead of suspending (default false)." }
+                }
             }
         },
         {

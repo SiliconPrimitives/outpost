@@ -628,9 +628,110 @@ async fn test_e2e_background_transfer_manage_and_notification() {
     assert_eq!(list_val["active_transfers"].as_u64(), Some(0));
     assert_eq!(list_val["transfers"].as_array().unwrap().len(), 1);
 
-    dispatch_tool(&client, "end_session", json!({ "session_id": s.session_id }))
+    dispatch_tool(&client, "end_session", json!({ "session_id": s.session_id, "purge": true }))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_e2e_caller_id_auto_resume_and_suspend_by_default() {
+    let (ws_base, _http_base, _state) = spawn_hub(HubConfig::default()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    spawn_worker(&ws_base, "w-resume", tmp.path().join("worker-resume"), "res").await;
+
+    let client1 = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "harness-pid-1".into(),
+    });
+    client1.connect().await.unwrap();
+    wait_for_worker(&client1, "w-resume").await;
+
+    // Start session with caller_id (e.g. Conversation ID or OpenCode _meta sessionID)
+    let s1: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client1,
+            "start_session",
+            json!({ "worker_id": "w-resume", "caller_id": "conv-aa92d613" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!s1.resumed);
+
+    dispatch_tool(
+        &client1,
+        "run_command",
+        json!({ "session_id": s1.session_id, "command": "mkdir -p proj && cd proj && echo warm > state.txt" }),
+    )
+    .await
+    .unwrap();
+
+    // Default end_session suspends (frees lock immediately without deleting workspace!)
+    let ended: EndSessionResult = serde_json::from_value(
+        dispatch_tool(&client1, "end_session", json!({ "session_id": s1.session_id }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!ended.purged);
+    assert_eq!(ended.state, Some(SessionState::Suspended));
+
+    // Simulate harness restart + /resume with a brand-new MCP client connection
+    let client2 = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "harness-pid-2".into(),
+    });
+    client2.connect().await.unwrap();
+
+    let s2: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client2,
+            "start_session",
+            json!({ "worker_id": "w-resume", "caller_id": "conv-aa92d613" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(s2.resumed);
+    assert_eq!(s2.session_id, s1.session_id);
+    assert!(s2.cwd.ends_with("proj"));
+
+    // Verify warm files are still intact
+    let out: RunCommandResult = serde_json::from_value(
+        dispatch_tool(&client2, "run_command", json!({ "session_id": s2.session_id, "command": "cat state.txt" }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out.stdout.trim(), "warm");
+
+    // Explicit purge=true permanently purges the session
+    let purged: EndSessionResult = serde_json::from_value(
+        dispatch_tool(&client2, "end_session", json!({ "session_id": s2.session_id, "purge": true }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(purged.purged);
+    assert_eq!(purged.state, Some(SessionState::Purged));
+
+    // Next start_session with same caller_id creates a brand-new session
+    let s3: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client2,
+            "start_session",
+            json!({ "worker_id": "w-resume", "caller_id": "conv-aa92d613" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!s3.resumed);
+    assert_ne!(s3.session_id, s1.session_id);
 }
 
 fn run_git_cmd(dir: &std::path::Path, args: &[&str]) {

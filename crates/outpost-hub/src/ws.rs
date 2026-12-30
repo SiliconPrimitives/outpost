@@ -373,7 +373,16 @@ async fn handle_client_rpc(
         "session.end" => {
             let p: EndSessionParams = serde_json::from_value(params)
                 .map_err(|e| RpcError::new(ErrorCode::InvalidParams, e.to_string()))?;
-            let res = state.purge_session(&p.session_id).await?;
+            let res = if p.purge {
+                state.purge_session(&p.session_id).await?
+            } else {
+                state.suspend_session(&p.session_id, "client_end_session").await?;
+                EndSessionResult {
+                    session_id: p.session_id,
+                    purged: false,
+                    state: Some(SessionState::Suspended),
+                }
+            };
             Ok(serde_json::to_value(res).unwrap())
         }
         // Standard forwarded session tools

@@ -98,6 +98,8 @@ pub struct SessionSummary {
     pub epoch: u64,
     pub created_at: DateTime<Utc>,
     pub last_active_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<String>,
     #[serde(default)]
     pub synced_repos: Vec<String>,
 }
@@ -110,6 +112,10 @@ pub struct StartSessionParams {
     pub match_attrs: BTreeMap<String, String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub caller_id: Option<String>,
+    #[serde(default)]
+    pub force_new: bool,
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
@@ -134,6 +140,10 @@ pub struct StartSessionResult {
     pub workspace_dir: String,
     pub cwd: String,
     pub epoch: u64,
+    #[serde(default)]
+    pub resumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,12 +154,16 @@ pub struct SessionStatusParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndSessionParams {
     pub session_id: String,
+    #[serde(default)]
+    pub purge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndSessionResult {
     pub session_id: String,
     pub purged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SessionState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

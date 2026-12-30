@@ -208,7 +208,7 @@ Workers do **not** require repositories to be cloned ahead of time. By default, 
 
 ### MCP Tools (`outpost mcp`)
 * **Discovery:** `hub_info`, `list_workers`
-* **Sessions:** `start_session`, `session_status`, `end_session`
+* **Sessions:** `start_session` (supports automatic get-or-resume via `caller_id`, OpenCode `_meta["ai.opencode/sessionID"]`, or `OUTPOST_CALLER_ID`), `session_status`, `end_session` (suspends & frees lock by default; `purge=true` deletes workspace)
 * **Execution:** `run_command` (stateful `cwd`/`env`, auto-backgrounds after `wait_ms`), `manage_task` (`list` | `status` | `send_input` | `kill`)
 * **Filesystem & Search:** `read_file`, `write_file`, `edit_file`, `list_dir`, `find_files`, `grep`
 * **Transfer & Git Sync:** `put_file`, `fetch_file` (inline for fast files, optional `background=true` / `wait_ms` for multi-GiB models), `manage_transfer` (`list` | `status` | `wait` | `cancel` with live progress/ETA & MCP completion notifications), `git_sync_push`, `git_sync_pull`

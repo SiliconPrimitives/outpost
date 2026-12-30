@@ -53,6 +53,7 @@ pub struct ClientEntry {
 pub struct SessionEntry {
     pub session_id: String,
     pub worker_id: String,
+    pub caller_id: Option<String>,
     pub client_conn_id: Option<Uuid>,
     pub state: SessionState,
     pub workspace_dir: String,
@@ -640,6 +641,67 @@ impl HubState {
         client_conn_id: Uuid,
         params: StartSessionParams,
     ) -> Result<StartSessionResult, RpcError> {
+        let caller_id = params
+            .caller_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Get-or-resume: if caller_id is supplied (and force_new is false), resume an
+        // existing non-purged session owned by this caller on the matching worker.
+        if let Some(ref cid) = caller_id {
+            if !params.force_new {
+                let existing_sid = {
+                    let inner = self.inner.lock().await;
+                    inner
+                        .sessions
+                        .values()
+                        .filter(|s| {
+                            s.state != SessionState::Purged
+                                && s.caller_id.as_deref() == Some(cid.as_str())
+                        })
+                        .filter(|s| {
+                            if let Some(ref wid) = params.worker_id {
+                                &s.worker_id == wid
+                            } else {
+                                inner.workers.get(&s.worker_id).is_some_and(|w| {
+                                    w.status != WorkerStatus::Offline
+                                        && w.traits.matches(&params.match_attrs, &params.tags)
+                                })
+                            }
+                        })
+                        .max_by_key(|s| s.last_active_at)
+                        .map(|s| s.session_id.clone())
+                };
+
+                if let Some(existing_sid) = existing_sid {
+                    let (worker_id, notice) = self
+                        .ensure_session_active(&existing_sid, client_conn_id, params.wait_timeout_ms)
+                        .await?;
+                    let inner = self.inner.lock().await;
+                    let s = inner.sessions.get(&existing_sid).ok_or_else(|| {
+                        RpcError::new(ErrorCode::SessionNotFound, "session disappeared")
+                    })?;
+                    let traits = inner
+                        .workers
+                        .get(&worker_id)
+                        .map(|w| w.traits.clone())
+                        .unwrap_or_default();
+                    return Ok(StartSessionResult {
+                        session_id: existing_sid,
+                        worker_id,
+                        traits,
+                        workspace_dir: s.workspace_dir.clone(),
+                        cwd: s.cwd.clone(),
+                        epoch: s.last_epoch,
+                        resumed: true,
+                        session_notice: notice,
+                    });
+                }
+            }
+        }
+
         let session_id = format!("sess-{}", &Uuid::new_v4().to_string()[..12]);
         let wait_timeout = Duration::from_millis(
             params
@@ -716,6 +778,7 @@ impl HubState {
             SessionEntry {
                 session_id: session_id.clone(),
                 worker_id: worker_id.clone(),
+                caller_id: caller_id.clone(),
                 client_conn_id: Some(client_conn_id),
                 state: SessionState::Active,
                 workspace_dir: opened.workspace_dir.clone(),
@@ -739,7 +802,7 @@ impl HubState {
             },
         );
 
-        info!(session_id = %session_id, worker_id = %worker_id, epoch, "session started");
+        info!(session_id = %session_id, worker_id = %worker_id, caller_id = ?caller_id, epoch, "session started");
         Ok(StartSessionResult {
             session_id,
             worker_id,
@@ -747,6 +810,8 @@ impl HubState {
             workspace_dir: opened.workspace_dir,
             cwd: opened.cwd,
             epoch,
+            resumed: false,
+            session_notice: None,
         })
     }
 
@@ -942,6 +1007,7 @@ impl HubState {
                 return Ok(EndSessionResult {
                     session_id: session_id.to_string(),
                     purged: true,
+                    state: Some(SessionState::Purged),
                 });
             }
             s.worker_id.clone()
@@ -980,6 +1046,7 @@ impl HubState {
         Ok(EndSessionResult {
             session_id: session_id.to_string(),
             purged: true,
+            state: Some(SessionState::Purged),
         })
     }
 
@@ -1003,6 +1070,7 @@ impl HubState {
             epoch: s.last_epoch,
             created_at: s.created_at,
             last_active_at: s.last_active_at,
+            caller_id: s.caller_id.clone(),
             synced_repos: s.synced_repos.clone(),
         })
     }
@@ -1107,6 +1175,7 @@ impl HubState {
                 epoch: s.last_epoch,
                 created_at: s.created_at,
                 last_active_at: s.last_active_at,
+                caller_id: s.caller_id.clone(),
                 synced_repos: s.synced_repos.clone(),
             })
             .collect();
