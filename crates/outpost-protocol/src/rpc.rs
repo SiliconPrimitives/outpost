@@ -94,7 +94,11 @@ pub struct SessionSummary {
     pub workspace_dir: String,
     pub cwd: String,
     pub active_tasks: usize,
+    #[serde(default)]
+    pub active_transfers: usize,
     pub idle_seconds: u64,
+    #[serde(default)]
+    pub idle_lock_ttl_s: u64,
     pub epoch: u64,
     pub created_at: DateTime<Utc>,
     pub last_active_at: DateTime<Utc>,
@@ -102,6 +106,29 @@ pub struct SessionSummary {
     pub caller_id: Option<String>,
     #[serde(default)]
     pub synced_repos: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubSessionsResult {
+    pub sessions: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubEvent {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub kind: String,
+    pub level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubEventsResult {
+    pub events: Vec<HubEvent>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -240,6 +240,15 @@ async fn handle_peer_socket(mut socket: WebSocket, state: Arc<HubState>, expecte
                                                     None,
                                                 )
                                                 .await;
+                                            state
+                                                .record_event(
+                                                    "task_finished",
+                                                    "info",
+                                                    Some(worker_id.clone()),
+                                                    Some(sid.to_string()),
+                                                    format!("background task finished (active_tasks={active})"),
+                                                )
+                                                .await;
                                         }
                                     }
                                 }
@@ -415,6 +424,22 @@ async fn handle_client_rpc(
             } else {
                 Duration::from_secs(60)
             };
+            let cmd_preview = if method == "session.run_command" {
+                params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(|c| {
+                        let one_line = c.lines().next().unwrap_or(c).trim();
+                        if one_line.chars().count() > 80 {
+                            let trunc: String = one_line.chars().take(80).collect();
+                            format!("{trunc}…")
+                        } else {
+                            one_line.to_string()
+                        }
+                    })
+            } else {
+                None
+            };
             let mut val = match state
                 .call_worker(&worker_id, &worker_method, params, timeout)
                 .await
@@ -424,9 +449,42 @@ async fn handle_client_rpc(
                     if e.code == ErrorCode::SessionNotFound {
                         state.release_missing_session(&session_id).await;
                     }
+                    state
+                        .record_event(
+                            "rpc_error",
+                            "error",
+                            Some(worker_id.clone()),
+                            Some(session_id.clone()),
+                            format!("{method} failed ({:?}): {}", e.code, e.message),
+                        )
+                        .await;
                     return Err(e);
                 }
             };
+            if let Some(cmd) = cmd_preview {
+                let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
+                let detail = if status == "running" {
+                    let tid = val.get("task_id").and_then(|v| v.as_str()).unwrap_or("?");
+                    format!("cmd [{tid} running]: {cmd}")
+                } else {
+                    let code = val.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+                    format!("cmd [exit {code}]: {cmd}")
+                };
+                let lvl = if val.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+                    "warn"
+                } else {
+                    "info"
+                };
+                state
+                    .record_event(
+                        "command",
+                        lvl,
+                        Some(worker_id.clone()),
+                        Some(session_id.clone()),
+                        detail,
+                    )
+                    .await;
+            }
             let new_cwd = val.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
             let active_tasks = val
                 .get("active_tasks")
@@ -505,6 +563,26 @@ async fn handle_client_rpc(
                 .get("remote_repo_path")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let bytes = val.get("bytes_transferred").and_then(|v| v.as_u64()).unwrap_or(0);
+            let evt_kind = if method == "session.git_sync_push_commit" {
+                "git_sync"
+            } else {
+                "transfer"
+            };
+            let target = val
+                .get("remote_repo_path")
+                .or_else(|| val.get("remote_path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            state
+                .record_event(
+                    evt_kind,
+                    "info",
+                    Some(worker_id),
+                    Some(session_id.clone()),
+                    format!("{evt_kind} push -> {target} ({bytes} B)"),
+                )
+                .await;
             state
                 .update_session_after_exec(&session_id, None, None, synced_repo)
                 .await;
@@ -550,6 +628,21 @@ async fn handle_client_rpc(
                     return Err(e);
                 }
             };
+            let bytes = val.get("bytes_transferred").and_then(|v| v.as_u64()).unwrap_or(0);
+            let evt_kind = if method == "session.git_sync_pull" {
+                "git_sync"
+            } else {
+                "transfer"
+            };
+            state
+                .record_event(
+                    evt_kind,
+                    "info",
+                    Some(worker_id),
+                    Some(session_id.clone()),
+                    format!("{method} completed ({bytes} B)"),
+                )
+                .await;
             state
                 .update_session_after_exec(&session_id, None, None, None)
                 .await;

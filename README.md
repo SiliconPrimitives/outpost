@@ -182,9 +182,10 @@ Other MCP harnesses ignore or do not need these settings—`wait_task` and `wait
 | `token` | `--token` / `OUTPOST_CLIENT_TOKEN` | *(none)* | Bearer token matching Hub's `client_token`. |
 | `client_id` | `--client-id` | `mcp-<host>-<pid>` | Client identifier shown in Hub logs. |
 
-### Status & Admin CLI Environment Variables
-* `OUTPOST_HUB_HTTP_URL` sets the default `--hub` URL for `outpost status` and `outpost release` (default `http://127.0.0.1:8443`).
-* `OUTPOST_ADMIN_TOKEN` provides the Bearer token for `outpost release <session_id> --action suspend|purge`.
+### Status, Live TUI & Admin CLI Environment Variables
+* `outpost top` launches an interactive terminal dashboard (`ratatui`) showing live worker status & GPU/CPU traits, active/suspended sessions, running remote tasks, and a real-time SSE event log (with `s` to suspend and `p` to purge sessions).
+* `OUTPOST_HUB_HTTP_URL` sets the default `--hub` URL for `outpost status`, `outpost top`, and `outpost release` (default `http://127.0.0.1:8443`).
+* `OUTPOST_ADMIN_TOKEN` provides the Bearer token for `outpost release <session_id> --action suspend|purge` (and `s`/`p` actions inside `outpost top`).
 * `RUST_LOG` controls logging verbosity on `stderr` (e.g. `RUST_LOG=debug`; defaults to `info`).
 
 ---
@@ -235,6 +236,9 @@ Workers do **not** require repositories to be cloned ahead of time. By default, 
 * `GET /api/v1/info` — Hub `protocol_version`, `app_version`, uptime, worker/session/queue counts, and `recent_incompatible_peers`.
 * `GET /api/v1/workers` — Full worker roster with traits, versions, `update_status`, `epoch`, and active session.
 * `GET /api/v1/sessions` — Active and suspended sessions.
+* `GET /api/v1/sessions/{id}/tasks` — Live background tasks inside an active session.
+* `GET /api/v1/events` — Recent Hub activity ring buffer (`?limit=N`, up to 300).
+* `GET /api/v1/events/stream` — Server-Sent Events (SSE) live stream of Hub events (`worker_online`, `worker_offline`, `session_*`, `command`, `task_finished`, `git_sync`, `transfer`, `rpc_error`).
 * `POST /api/v1/sessions/{id}/release` — Force `{"action": "suspend"}` or `{"action": "purge"}` (protected by `admin_token` if configured).
 
 ---

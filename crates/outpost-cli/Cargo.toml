@@ -10,11 +10,15 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
 outpost-hub.workspace = true
 outpost-mcp.workspace = true
 outpost-protocol.workspace = true
 outpost-worker.workspace = true
+ratatui.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

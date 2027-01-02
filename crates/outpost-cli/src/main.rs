@@ -1,3 +1,5 @@
+mod tui;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use outpost_hub::config::HubConfig;
@@ -76,6 +78,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Interactive live terminal monitor for workers, sessions, tasks, and events
+    Top {
+        #[arg(long, default_value = "http://127.0.0.1:8443", env = "OUTPOST_HUB_HTTP_URL")]
+        hub: String,
+        #[arg(long, env = "OUTPOST_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+        #[arg(long, default_value_t = 1500)]
+        refresh_ms: u64,
+    },
     /// Force-suspend or purge a session on the Hub
     Release {
         session_id: String,
@@ -109,14 +120,17 @@ fn load_toml<T: serde::de::DeserializeOwned + Default>(path: Option<PathBuf>) ->
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Always write logs to stderr so `outpost mcp` stdout stays strictly clean JSON-RPC
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
+
+    // Suppress stderr logs in interactive TUI mode so logs never corrupt the screen
+    if !matches!(cli.command, Commands::Top { .. }) {
+        // Always write logs to stderr so `outpost mcp` stdout stays strictly clean JSON-RPC
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
 
     match cli.command {
         Commands::Hub {
@@ -288,6 +302,11 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Top {
+            hub,
+            admin_token,
+            refresh_ms,
+        } => tui::run_tui(hub, admin_token, refresh_ms).await,
         Commands::Release {
             session_id,
             action,

@@ -1028,6 +1028,105 @@ async fn test_e2e_wait_task_reconnect_and_wait_transfer() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn test_e2e_hub_events_sse_and_session_tasks_api() {
+    let (ws_base, http_base, _state) = spawn_hub(HubConfig::default()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    spawn_worker(&ws_base, "w-mon", tmp.path().join("worker-mon"), "mon").await;
+
+    let client = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "test-mon".into(),
+    });
+    client.connect().await.unwrap();
+    wait_for_worker(&client, "w-mon").await;
+
+    // Subscribe to live SSE stream before starting session
+    let http = reqwest::Client::new();
+    let sse_resp = http
+        .get(format!("{http_base}/api/v1/events/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert!(sse_resp.status().is_success());
+    let mut sse_stream = sse_resp.bytes_stream();
+
+    let s: StartSessionResult = serde_json::from_value(
+        dispatch_tool(&client, "start_session", json!({ "worker_id": "w-mon" }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Launch a background task and inspect it via GET /api/v1/sessions/{id}/tasks
+    let bg: RunCommandResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "run_command",
+            json!({
+                "session_id": s.session_id,
+                "command": "sleep 2; echo mon_done",
+                "wait_ms": 100
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bg.status, "running");
+
+    let tasks_res: ManageTaskResult = http
+        .get(format!("{http_base}/api/v1/sessions/{}/tasks", s.session_id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tasks = tasks_res.tasks.unwrap_or_default();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, bg.task_id.unwrap());
+    assert_eq!(tasks[0].status, "running");
+
+    // Verify GET /api/v1/events returns worker_online + session_start + command events
+    let evts: HubEventsResult = http
+        .get(format!("{http_base}/api/v1/events?limit=50"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(evts.events.iter().any(|e| e.kind == "worker_online"));
+    assert!(evts.events.iter().any(|e| e.kind == "session_start"));
+    assert!(evts.events.iter().any(|e| e.kind == "command"));
+
+    // Verify SSE stream pushed at least one live hub_event frame
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let chunk_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        chunk_text.contains("event: hub_event") && chunk_text.contains("data:"),
+        "unexpected SSE payload: {chunk_text}"
+    );
+
+    dispatch_tool(
+        &client,
+        "end_session",
+        json!({ "session_id": s.session_id, "purge": true }),
+    )
+    .await
+    .unwrap();
+}
+
 fn run_git_cmd(dir: &std::path::Path, args: &[&str]) {
     let st = Command::new("git")
         .current_dir(dir)

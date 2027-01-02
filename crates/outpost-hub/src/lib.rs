@@ -25,10 +25,13 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/info", get(http::get_info))
         .route("/api/v1/workers", get(http::get_workers))
         .route("/api/v1/sessions", get(http::get_sessions))
+        .route("/api/v1/sessions/{id}/tasks", get(http::get_session_tasks))
         .route(
             "/api/v1/sessions/{id}/release",
             post(http::post_release_session),
         )
+        .route("/api/v1/events", get(http::get_events))
+        .route("/api/v1/events/stream", get(http::get_events_stream))
         .with_state(state)
 }
 

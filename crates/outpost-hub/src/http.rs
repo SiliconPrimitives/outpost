@@ -1,13 +1,31 @@
 use crate::state::HubState;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{
+        IntoResponse,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures_util::stream::{self, Stream};
 use outpost_protocol::*;
+use serde::Deserialize;
 use serde_json::json;
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    #[serde(default = "default_events_limit")]
+    pub limit: usize,
+}
+
+fn default_events_limit() -> usize {
+    100
+}
 
 pub fn check_bearer_token(headers: &HeaderMap, expected: Option<&str>) -> bool {
     let Some(expected) = expected else {
@@ -37,7 +55,56 @@ pub async fn get_workers(State(state): State<Arc<HubState>>) -> impl IntoRespons
 }
 
 pub async fn get_sessions(State(state): State<Arc<HubState>>) -> impl IntoResponse {
-    Json(json!({ "sessions": state.list_sessions().await }))
+    Json(HubSessionsResult {
+        sessions: state.list_sessions().await,
+    })
+}
+
+pub async fn get_session_tasks(
+    State(state): State<Arc<HubState>>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    match state.list_session_tasks(&session_id).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(e) => {
+            let code = match e.code {
+                ErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
+                ErrorCode::WorkerOffline => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (code, Json(serde_json::to_value(e).unwrap()))
+        }
+    }
+}
+
+pub async fn get_events(
+    State(state): State<Arc<HubState>>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.clamp(1, 300);
+    Json(HubEventsResult {
+        events: state.list_events(limit).await,
+    })
+}
+
+pub async fn get_events_stream(
+    State(state): State<Arc<HubState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.subscribe_events();
+    let stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(evt) => {
+                    let data = serde_json::to_string(&evt).unwrap_or_default();
+                    let sse = Event::default().event("hub_event").data(data);
+                    return Some((Ok::<Event, Infallible>(sse), rx));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 pub async fn post_release_session(

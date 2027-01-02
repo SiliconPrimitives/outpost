@@ -6,9 +6,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tracing::{info, warn};
 use uuid::Uuid;
+
+const MAX_EVENT_HISTORY: usize = 300;
 
 #[derive(Clone)]
 pub struct WsTx {
@@ -106,16 +108,20 @@ pub struct HubInner {
     pub wait_queue: VecDeque<QueueWaiter>,
     pub pending_worker_rpcs: HashMap<Uuid, oneshot::Sender<WireMessage>>,
     pub recent_incompatible_peers: VecDeque<IncompatiblePeerRecord>,
+    pub events: VecDeque<HubEvent>,
+    pub next_event_seq: u64,
 }
 
 pub struct HubState {
     pub config: HubConfig,
     pub inner: Mutex<HubInner>,
     pub stream_routes: RwLock<HashMap<Uuid, StreamRoute>>,
+    pub event_tx: broadcast::Sender<HubEvent>,
 }
 
 impl HubState {
     pub fn new(config: HubConfig) -> Arc<Self> {
+        let (event_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             config,
             inner: Mutex::new(HubInner {
@@ -126,17 +132,128 @@ impl HubState {
                 wait_queue: VecDeque::new(),
                 pending_worker_rpcs: HashMap::new(),
                 recent_incompatible_peers: VecDeque::new(),
+                events: VecDeque::new(),
+                next_event_seq: 1,
             }),
             stream_routes: RwLock::new(HashMap::new()),
+            event_tx,
         })
+    }
+
+    fn push_event_locked(
+        inner: &mut HubInner,
+        event_tx: &broadcast::Sender<HubEvent>,
+        kind: &str,
+        level: &str,
+        worker_id: Option<String>,
+        session_id: Option<String>,
+        message: impl Into<String>,
+    ) {
+        let evt = HubEvent {
+            seq: inner.next_event_seq,
+            timestamp: Utc::now(),
+            kind: kind.to_string(),
+            level: level.to_string(),
+            worker_id,
+            session_id,
+            message: message.into(),
+        };
+        inner.next_event_seq += 1;
+        if inner.events.len() >= MAX_EVENT_HISTORY {
+            inner.events.pop_front();
+        }
+        inner.events.push_back(evt.clone());
+        let _ = event_tx.send(evt);
+    }
+
+    pub async fn record_event(
+        &self,
+        kind: &str,
+        level: &str,
+        worker_id: Option<String>,
+        session_id: Option<String>,
+        message: impl Into<String>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            kind,
+            level,
+            worker_id,
+            session_id,
+            message,
+        );
+    }
+
+    pub async fn list_events(&self, limit: usize) -> Vec<HubEvent> {
+        let inner = self.inner.lock().await;
+        let len = inner.events.len();
+        let skip = len.saturating_sub(limit);
+        inner.events.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HubEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub async fn list_session_tasks(&self, session_id: &str) -> Result<ManageTaskResult, RpcError> {
+        let (worker_id, state) = {
+            let inner = self.inner.lock().await;
+            let Some(s) = inner.sessions.get(session_id) else {
+                return Err(RpcError::new(
+                    ErrorCode::SessionNotFound,
+                    format!("session '{session_id}' not found"),
+                ));
+            };
+            (s.worker_id.clone(), s.state)
+        };
+        if state != SessionState::Active {
+            return Ok(ManageTaskResult {
+                tasks: Some(Vec::new()),
+                task: None,
+                output: None,
+                message: "session suspended".to_string(),
+                active_tasks: 0,
+                session_notice: None,
+            });
+        }
+        let val = self
+            .call_worker(
+                &worker_id,
+                "worker.manage_task",
+                serde_json::to_value(ManageTaskParams {
+                    session_id: session_id.to_string(),
+                    action: TaskAction::List,
+                    task_id: None,
+                    input: None,
+                    tail_bytes: None,
+                    wait_ms: None,
+                })
+                .unwrap(),
+                Duration::from_secs(10),
+            )
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))
     }
 
     pub async fn record_incompatible_peer(&self, record: IncompatiblePeerRecord) {
         let mut inner = self.inner.lock().await;
+        let msg = format!(
+            "rejected {:?} '{}' (proto={} app={}): {}",
+            record.role, record.peer_id, record.protocol_version, record.app_version, record.reason
+        );
+        let wid = if record.role == PeerRole::Worker {
+            Some(record.peer_id.clone())
+        } else {
+            None
+        };
         if inner.recent_incompatible_peers.len() >= self.config.max_incompatible_history {
             inner.recent_incompatible_peers.pop_front();
         }
         inner.recent_incompatible_peers.push_back(record);
+        Self::push_event_locked(&mut inner, &self.event_tx, "incompatible_peer", "warn", wid, None, msg);
     }
 
     pub async fn register_worker(
@@ -151,6 +268,14 @@ impl HubState {
     ) {
         let mut inner = self.inner.lock().await;
         let now = Utc::now();
+        let is_outdated = update_status == UpdateStatus::OutdatedCompatible;
+        let evt_msg = format!(
+            "worker online (app={} proto={}{})",
+            app_version,
+            protocol_version,
+            if is_outdated { ", OUTDATED" } else { "" }
+        );
+        let reconnected = inner.workers.contains_key(&worker_id);
         if let Some(existing) = inner.workers.get_mut(&worker_id) {
             existing.conn_id = conn_id;
             existing.protocol_version = protocol_version;
@@ -183,16 +308,29 @@ impl HubState {
                 },
             );
         }
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            if reconnected { "worker_reconnect" } else { "worker_online" },
+            if is_outdated { "warn" } else { "info" },
+            Some(worker_id),
+            None,
+            evt_msg,
+        );
         Self::dispatch_queue_locked(&mut inner);
     }
 
     pub async fn unregister_worker(&self, worker_id: &str, conn_id: Uuid) {
         let mut inner = self.inner.lock().await;
+        let mut went_offline = false;
+        let mut suspended_sid = None;
         if let Some(w) = inner.workers.get_mut(worker_id) {
             if w.conn_id == conn_id {
                 w.status = WorkerStatus::Offline;
                 w.ws_tx = None;
+                went_offline = true;
                 if let Some(sid) = w.active_session_id.take() {
+                    suspended_sid = Some(sid.clone());
                     if let Some(s) = inner.sessions.get_mut(&sid) {
                         if s.state == SessionState::Active {
                             s.state = SessionState::Suspended;
@@ -203,6 +341,17 @@ impl HubState {
                     }
                 }
             }
+        }
+        if went_offline {
+            Self::push_event_locked(
+                &mut inner,
+                &self.event_tx,
+                "worker_offline",
+                "warn",
+                Some(worker_id.to_string()),
+                suspended_sid,
+                "worker disconnected (offline)",
+            );
         }
         drop(inner);
         self.cleanup_streams_for_conn(conn_id).await;
@@ -803,6 +952,21 @@ impl HubState {
         );
 
         info!(session_id = %session_id, worker_id = %worker_id, caller_id = ?caller_id, epoch, "session started");
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            "session_start",
+            "info",
+            Some(worker_id.clone()),
+            Some(session_id.clone()),
+            format!(
+                "session started (epoch={epoch}{})",
+                caller_id
+                    .as_deref()
+                    .map(|c| format!(", caller={c}"))
+                    .unwrap_or_default()
+            ),
+        );
         Ok(StartSessionResult {
             session_id,
             worker_id,
@@ -909,6 +1073,17 @@ impl HubState {
         };
 
         info!(session_id = %session_id, worker_id = %worker_id, notice = ?notice, "session revived");
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            "session_revive",
+            "info",
+            Some(worker_id.clone()),
+            Some(session_id.to_string()),
+            notice
+                .clone()
+                .unwrap_or_else(|| "session revived from suspended state".to_string()),
+        );
         Ok((worker_id, notice))
     }
 
@@ -990,6 +1165,15 @@ impl HubState {
             }
         }
         Self::dispatch_queue_locked(&mut inner);
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            "session_suspend",
+            "info",
+            Some(worker_id.clone()),
+            Some(session_id.to_string()),
+            format!("session suspended (reason={reason}, stopped_tasks={stopped_tasks})"),
+        );
         info!(session_id = %session_id, worker_id = %worker_id, reason = %reason, stopped_tasks, "session suspended");
         Ok(())
     }
@@ -1042,6 +1226,15 @@ impl HubState {
             }
         }
         Self::dispatch_queue_locked(&mut inner);
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            "session_purge",
+            "info",
+            Some(worker_id.clone()),
+            Some(session_id.to_string()),
+            "session purged",
+        );
         info!(session_id = %session_id, worker_id = %worker_id, "session purged");
         Ok(EndSessionResult {
             session_id: session_id.to_string(),
@@ -1062,7 +1255,7 @@ impl HubState {
         } else {
             None
         };
-        if let Some(wid) = worker_id {
+        if let Some(wid) = worker_id.clone() {
             if let Some(w) = inner.workers.get_mut(&wid) {
                 if w.active_session_id.as_deref() == Some(session_id) {
                     w.active_session_id = None;
@@ -1073,6 +1266,15 @@ impl HubState {
             }
         }
         Self::dispatch_queue_locked(&mut inner);
+        Self::push_event_locked(
+            &mut inner,
+            &self.event_tx,
+            "session_missing",
+            "warn",
+            worker_id,
+            Some(session_id.to_string()),
+            "released zombie session after worker reported SESSION_NOT_FOUND",
+        );
         warn!(session_id = %session_id, "released zombie session after worker reported SESSION_NOT_FOUND");
     }
 
@@ -1092,7 +1294,9 @@ impl HubState {
             workspace_dir: s.workspace_dir.clone(),
             cwd: s.cwd.clone(),
             active_tasks: s.active_tasks,
+            active_transfers: s.active_transfers,
             idle_seconds: (now - s.last_active_at).num_seconds().max(0) as u64,
+            idle_lock_ttl_s: s.idle_lock_ttl_s,
             epoch: s.last_epoch,
             created_at: s.created_at,
             last_active_at: s.last_active_at,
@@ -1197,7 +1401,9 @@ impl HubState {
                 workspace_dir: s.workspace_dir.clone(),
                 cwd: s.cwd.clone(),
                 active_tasks: s.active_tasks,
+                active_transfers: s.active_transfers,
                 idle_seconds: (now - s.last_active_at).num_seconds().max(0) as u64,
+                idle_lock_ttl_s: s.idle_lock_ttl_s,
                 epoch: s.last_epoch,
                 created_at: s.created_at,
                 last_active_at: s.last_active_at,
