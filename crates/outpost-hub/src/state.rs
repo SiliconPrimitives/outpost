@@ -2,8 +2,11 @@ use crate::config::HubConfig;
 use axum::extract::ws::Message;
 use chrono::{DateTime, Utc};
 use outpost_protocol::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
@@ -11,6 +14,63 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const MAX_EVENT_HISTORY: usize = 300;
+const HUB_STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedHubState {
+    version: u32,
+    #[serde(default)]
+    sessions: Vec<PersistedSession>,
+    #[serde(default)]
+    workers: Vec<PersistedWorker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedWorker {
+    worker_id: String,
+    #[serde(default)]
+    protocol_version: String,
+    #[serde(default)]
+    app_version: String,
+    #[serde(default)]
+    traits: Traits,
+    epoch: u64,
+    #[serde(default)]
+    last_session_id: Option<String>,
+    #[serde(default)]
+    active_session_id: Option<String>,
+    #[serde(default)]
+    last_heartbeat_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSession {
+    session_id: String,
+    worker_id: String,
+    #[serde(default)]
+    caller_id: Option<String>,
+    state: SessionState,
+    workspace_dir: String,
+    cwd: String,
+    #[serde(default)]
+    active_tasks: usize,
+    #[serde(default)]
+    daemon_only_tasks: bool,
+    last_epoch: u64,
+    idle_lock_ttl_s: u64,
+    purge_ttl_s: u64,
+    #[serde(default)]
+    persist_on_disconnect: bool,
+    max_detached_ttl_s: u64,
+    created_at: DateTime<Utc>,
+    last_active_at: DateTime<Utc>,
+    #[serde(default)]
+    suspended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    stopped_tasks_on_suspend: usize,
+    #[serde(default)]
+    synced_repos: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct WsTx {
@@ -122,22 +182,217 @@ pub struct HubState {
 impl HubState {
     pub fn new(config: HubConfig) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(256);
+        let mut inner = HubInner {
+            started_at: Utc::now(),
+            workers: HashMap::new(),
+            clients: HashMap::new(),
+            sessions: HashMap::new(),
+            wait_queue: VecDeque::new(),
+            pending_worker_rpcs: HashMap::new(),
+            recent_incompatible_peers: VecDeque::new(),
+            events: VecDeque::new(),
+            next_event_seq: 1,
+        };
+        if let Some(ref data_dir) = config.data_dir {
+            Self::load_persisted_state(data_dir, &mut inner);
+        }
         Arc::new(Self {
             config,
-            inner: Mutex::new(HubInner {
-                started_at: Utc::now(),
-                workers: HashMap::new(),
-                clients: HashMap::new(),
-                sessions: HashMap::new(),
-                wait_queue: VecDeque::new(),
-                pending_worker_rpcs: HashMap::new(),
-                recent_incompatible_peers: VecDeque::new(),
-                events: VecDeque::new(),
-                next_event_seq: 1,
-            }),
+            inner: Mutex::new(inner),
             stream_routes: RwLock::new(HashMap::new()),
             event_tx,
         })
+    }
+
+    fn state_file_path(data_dir: &PathBuf) -> PathBuf {
+        data_dir.join("state.json")
+    }
+
+    fn load_persisted_state(data_dir: &PathBuf, inner: &mut HubInner) {
+        let path = Self::state_file_path(data_dir);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let parsed: PersistedHubState = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "failed to parse persisted hub state.json; starting fresh");
+                return;
+            }
+        };
+
+        let now = Utc::now();
+        let mut restored_sessions = 0usize;
+        for ps in parsed.sessions {
+            if ps.state == SessionState::Purged {
+                continue;
+            }
+            inner.sessions.insert(
+                ps.session_id.clone(),
+                SessionEntry {
+                    session_id: ps.session_id,
+                    worker_id: ps.worker_id,
+                    caller_id: ps.caller_id,
+                    client_conn_id: None,
+                    state: ps.state,
+                    workspace_dir: ps.workspace_dir,
+                    cwd: ps.cwd,
+                    active_tasks: ps.active_tasks,
+                    active_transfers: 0,
+                    daemon_only_tasks: ps.daemon_only_tasks,
+                    last_epoch: ps.last_epoch,
+                    idle_lock_ttl_s: ps.idle_lock_ttl_s,
+                    purge_ttl_s: ps.purge_ttl_s,
+                    persist_on_disconnect: ps.persist_on_disconnect,
+                    max_detached_ttl_s: ps.max_detached_ttl_s,
+                    created_at: ps.created_at,
+                    last_active_at: ps.last_active_at,
+                    disconnected_at: None,
+                    suspended_at: ps.suspended_at,
+                    stopped_tasks_on_suspend: ps.stopped_tasks_on_suspend,
+                    synced_repos: ps.synced_repos,
+                },
+            );
+            restored_sessions += 1;
+        }
+
+        // Seed offline worker placeholders so epochs, last_session_id, and active session
+        // locks survive Hub restarts and clients get WorkerOffline (retryable) rather than
+        // WorkerNotFound while workers reconnect (~1s).
+        for pw in parsed.workers {
+            let active_sid = pw.active_session_id.filter(|sid| {
+                inner
+                    .sessions
+                    .get(sid)
+                    .is_some_and(|s| s.state == SessionState::Active && s.worker_id == pw.worker_id)
+            });
+            inner.workers.insert(
+                pw.worker_id.clone(),
+                WorkerEntry {
+                    worker_id: pw.worker_id,
+                    conn_id: Uuid::nil(),
+                    protocol_version: if pw.protocol_version.is_empty() {
+                        PROTOCOL_VERSION.to_string()
+                    } else {
+                        pw.protocol_version
+                    },
+                    app_version: if pw.app_version.is_empty() {
+                        APP_VERSION.to_string()
+                    } else {
+                        pw.app_version
+                    },
+                    update_status: UpdateStatus::Current,
+                    traits: pw.traits,
+                    status: WorkerStatus::Offline,
+                    epoch: pw.epoch,
+                    last_session_id: pw.last_session_id,
+                    active_session_id: active_sid,
+                    last_heartbeat_at: pw.last_heartbeat_at.unwrap_or(now),
+                    ws_tx: None,
+                },
+            );
+        }
+
+        // Ensure every restored session's worker has an offline placeholder entry
+        let session_refs: Vec<(String, String, SessionState, u64)> = inner
+            .sessions
+            .values()
+            .map(|s| (s.worker_id.clone(), s.session_id.clone(), s.state, s.last_epoch))
+            .collect();
+        for (wid, sid, state, epoch) in session_refs {
+            let entry = inner.workers.entry(wid.clone()).or_insert_with(|| WorkerEntry {
+                worker_id: wid,
+                conn_id: Uuid::nil(),
+                protocol_version: PROTOCOL_VERSION.to_string(),
+                app_version: APP_VERSION.to_string(),
+                update_status: UpdateStatus::Current,
+                traits: Traits::default(),
+                status: WorkerStatus::Offline,
+                epoch,
+                last_session_id: Some(sid.clone()),
+                active_session_id: None,
+                last_heartbeat_at: now,
+                ws_tx: None,
+            });
+            if state == SessionState::Active && entry.active_session_id.is_none() {
+                entry.active_session_id = Some(sid);
+            }
+        }
+
+        if restored_sessions > 0 || !inner.workers.is_empty() {
+            info!(
+                path = %path.display(),
+                sessions = restored_sessions,
+                workers = inner.workers.len(),
+                "restored persisted hub state"
+            );
+        }
+    }
+
+    fn save_state_locked(&self, inner: &HubInner) {
+        let Some(ref data_dir) = self.config.data_dir else {
+            return;
+        };
+        if let Err(e) = fs::create_dir_all(data_dir) {
+            warn!(dir = %data_dir.display(), error = %e, "failed to create hub data_dir");
+            return;
+        }
+        let sessions: Vec<PersistedSession> = inner
+            .sessions
+            .values()
+            .filter(|s| s.state != SessionState::Purged)
+            .map(|s| PersistedSession {
+                session_id: s.session_id.clone(),
+                worker_id: s.worker_id.clone(),
+                caller_id: s.caller_id.clone(),
+                state: s.state,
+                workspace_dir: s.workspace_dir.clone(),
+                cwd: s.cwd.clone(),
+                active_tasks: s.active_tasks,
+                daemon_only_tasks: s.daemon_only_tasks,
+                last_epoch: s.last_epoch,
+                idle_lock_ttl_s: s.idle_lock_ttl_s,
+                purge_ttl_s: s.purge_ttl_s,
+                persist_on_disconnect: s.persist_on_disconnect,
+                max_detached_ttl_s: s.max_detached_ttl_s,
+                created_at: s.created_at,
+                last_active_at: s.last_active_at,
+                suspended_at: s.suspended_at,
+                stopped_tasks_on_suspend: s.stopped_tasks_on_suspend,
+                synced_repos: s.synced_repos.clone(),
+            })
+            .collect();
+        let workers: Vec<PersistedWorker> = inner
+            .workers
+            .values()
+            .map(|w| PersistedWorker {
+                worker_id: w.worker_id.clone(),
+                protocol_version: w.protocol_version.clone(),
+                app_version: w.app_version.clone(),
+                traits: w.traits.clone(),
+                epoch: w.epoch,
+                last_session_id: w.last_session_id.clone(),
+                active_session_id: w.active_session_id.clone(),
+                last_heartbeat_at: Some(w.last_heartbeat_at),
+            })
+            .collect();
+        let snapshot = PersistedHubState {
+            version: HUB_STATE_VERSION,
+            sessions,
+            workers,
+        };
+        let Ok(json_bytes) = serde_json::to_vec_pretty(&snapshot) else {
+            return;
+        };
+        let path = Self::state_file_path(data_dir);
+        let tmp_path = data_dir.join("state.json.tmp");
+        if let Err(e) = fs::write(&tmp_path, json_bytes) {
+            warn!(path = %tmp_path.display(), error = %e, "failed to write hub state.json.tmp");
+            return;
+        }
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            warn!(path = %path.display(), error = %e, "failed to rename hub state.json");
+        }
     }
 
     fn push_event_locked(
@@ -195,6 +450,17 @@ impl HubState {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<HubEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Force-send a WebSocket Close frame to a worker (used in tests to simulate Hub shutdown).
+    pub async fn force_close_worker(&self, worker_id: &str) {
+        let tx = {
+            let mut inner = self.inner.lock().await;
+            inner.workers.get_mut(worker_id).and_then(|w| w.ws_tx.take())
+        };
+        if let Some(wtx) = tx {
+            let _ = wtx.send_ctl(Message::Close(None)).await;
+        }
     }
 
     pub async fn list_session_tasks(&self, session_id: &str) -> Result<ManageTaskResult, RpcError> {
@@ -318,6 +584,7 @@ impl HubState {
             evt_msg,
         );
         Self::dispatch_queue_locked(&mut inner);
+        self.save_state_locked(&inner);
     }
 
     pub async fn unregister_worker(&self, worker_id: &str, conn_id: Uuid) {
@@ -352,6 +619,7 @@ impl HubState {
                 suspended_sid,
                 "worker disconnected (offline)",
             );
+            self.save_state_locked(&inner);
         }
         drop(inner);
         self.cleanup_streams_for_conn(conn_id).await;
@@ -967,6 +1235,7 @@ impl HubState {
                     .unwrap_or_default()
             ),
         );
+        self.save_state_locked(&inner);
         Ok(StartSessionResult {
             session_id,
             worker_id,
@@ -1084,6 +1353,7 @@ impl HubState {
                 .clone()
                 .unwrap_or_else(|| "session revived from suspended state".to_string()),
         );
+        self.save_state_locked(&inner);
         Ok((worker_id, notice))
     }
 
@@ -1095,19 +1365,30 @@ impl HubState {
         synced_repo: Option<String>,
     ) {
         let mut inner = self.inner.lock().await;
+        let mut changed = false;
         if let Some(s) = inner.sessions.get_mut(session_id) {
             s.last_active_at = Utc::now();
             if let Some(c) = cwd {
-                s.cwd = c;
+                if s.cwd != c {
+                    s.cwd = c;
+                    changed = true;
+                }
             }
             if let Some(n) = active_tasks {
-                s.active_tasks = n;
+                if s.active_tasks != n {
+                    s.active_tasks = n;
+                    changed = true;
+                }
             }
             if let Some(r) = synced_repo {
                 if !s.synced_repos.contains(&r) {
                     s.synced_repos.push(r);
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.save_state_locked(&inner);
         }
     }
 
@@ -1174,6 +1455,7 @@ impl HubState {
             Some(session_id.to_string()),
             format!("session suspended (reason={reason}, stopped_tasks={stopped_tasks})"),
         );
+        self.save_state_locked(&inner);
         info!(session_id = %session_id, worker_id = %worker_id, reason = %reason, stopped_tasks, "session suspended");
         Ok(())
     }
@@ -1235,6 +1517,7 @@ impl HubState {
             Some(session_id.to_string()),
             "session purged",
         );
+        self.save_state_locked(&inner);
         info!(session_id = %session_id, worker_id = %worker_id, "session purged");
         Ok(EndSessionResult {
             session_id: session_id.to_string(),
@@ -1275,6 +1558,7 @@ impl HubState {
             Some(session_id.to_string()),
             "released zombie session after worker reported SESSION_NOT_FOUND",
         );
+        self.save_state_locked(&inner);
         warn!(session_id = %session_id, "released zombie session after worker reported SESSION_NOT_FOUND");
     }
 

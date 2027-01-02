@@ -15,6 +15,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 async fn spawn_hub(mut cfg: HubConfig) -> (String, String, std::sync::Arc<HubState>) {
     cfg.listen = "127.0.0.1:0".into();
+    cfg.data_dir = None; // Keep unit/e2e tests isolated from ~/.outpost-hub
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = HubState::new(cfg);
@@ -1125,6 +1126,176 @@ async fn test_e2e_hub_events_sse_and_session_tasks_api() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn test_e2e_hub_restart_preserves_sessions_and_mid_wait_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub_data = tmp.path().join("hub-data");
+    let worker_data = tmp.path().join("worker-hub-restart");
+
+    // Reserve a fixed local port so Hub #2 can rebind the same address after Hub #1 is killed
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener1.local_addr().unwrap();
+    let ws_base = format!("ws://{addr}");
+
+    let mut cfg1 = HubConfig::default();
+    cfg1.listen = addr.to_string();
+    cfg1.data_dir = Some(hub_data.clone());
+    let state1 = HubState::new(cfg1.clone());
+    let state1_c = state1.clone();
+    let hub1_handle = tokio::spawn(async move {
+        let _ = outpost_hub::serve_with_state(listener1, state1_c).await;
+    });
+
+    // Spawn a real reconnecting worker (run_worker) so it reconnects to Hub #2 automatically
+    let mut wcfg = WorkerConfig {
+        worker_id: "w-hub-restart".to_string(),
+        hub_url: format!("{ws_base}/ws/worker"),
+        data_dir: worker_data,
+        ..Default::default()
+    };
+    wcfg.traits.tags.insert("hub-restart".into());
+    let worker_handle = tokio::spawn(async move {
+        let _ = outpost_worker::run_worker(wcfg).await;
+    });
+
+    let client = HubClient::new(ClientConfig {
+        hub_url: format!("{ws_base}/ws/client"),
+        token: None,
+        client_id: "test-hub-restart".into(),
+    });
+    client.connect().await.unwrap();
+    wait_for_worker(&client, "w-hub-restart").await;
+
+    // 1. Create a suspended session first to verify suspended sessions also survive Hub restart
+    let s_susp: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "start_session",
+            json!({ "worker_id": "w-hub-restart", "caller_id": "conv-suspended" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    dispatch_tool(
+        &client,
+        "end_session",
+        json!({ "session_id": s_susp.session_id }),
+    )
+    .await
+    .unwrap();
+
+    // 2. Start active session and launch a ~3s remote background command
+    let s_act: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "start_session",
+            json!({
+                "worker_id": "w-hub-restart",
+                "caller_id": "conv-active",
+                "persist_on_disconnect": true
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bg: RunCommandResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "run_command",
+            json!({
+                "session_id": s_act.session_id,
+                "command": "sleep 3; echo survived_hub_restart",
+                "wait_ms": 100
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bg.status, "running");
+    let task_id = bg.task_id.unwrap();
+
+    // Start wait_task in the background
+    let client_wait = client.clone();
+    let sid_wait = s_act.session_id.clone();
+    let waiter = tokio::spawn(async move {
+        dispatch_tool(
+            &client_wait,
+            "wait_task",
+            json!({
+                "session_id": sid_wait,
+                "task_id": task_id,
+                "offline_grace_ms": 20000
+            }),
+        )
+        .await
+    });
+
+    // 3. Kill Hub #1 mid-wait_task and bring up Hub #2 with the same data_dir!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Force-close worker & client sockets + stop listener (simulating OS socket teardown on Hub exit)
+    state1.force_close_worker("w-hub-restart").await;
+    hub1_handle.abort();
+    client.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let listener2 = TcpListener::bind(addr).await.unwrap();
+    let state2 = HubState::new(cfg1);
+    let state2_c = state2.clone();
+    let hub2_handle = tokio::spawn(async move {
+        let _ = outpost_hub::serve_with_state(listener2, state2_c).await;
+    });
+
+    // wait_task must seamlessly reconnect to Hub #2 and return the completed task output!
+    let waited_val = waiter.await.unwrap().unwrap();
+    assert_eq!(waited_val["task"]["status"].as_str(), Some("completed"));
+    assert_eq!(waited_val["task"]["exit_code"].as_i64(), Some(0));
+    assert!(
+        waited_val["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("survived_hub_restart"),
+        "expected survived_hub_restart, got {:?}",
+        waited_val
+    );
+
+    // 4. Release active session and verify suspended session also survived Hub restart via caller_id!
+    dispatch_tool(
+        &client,
+        "end_session",
+        json!({ "session_id": s_act.session_id, "purge": true }),
+    )
+    .await
+    .unwrap();
+
+    let s_susp_resumed: StartSessionResult = serde_json::from_value(
+        dispatch_tool(
+            &client,
+            "start_session",
+            json!({ "worker_id": "w-hub-restart", "caller_id": "conv-suspended" }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(s_susp_resumed.resumed);
+    assert_eq!(s_susp_resumed.session_id, s_susp.session_id);
+
+    dispatch_tool(
+        &client,
+        "end_session",
+        json!({ "session_id": s_susp_resumed.session_id, "purge": true }),
+    )
+    .await
+    .unwrap();
+
+    worker_handle.abort();
+    hub2_handle.abort();
 }
 
 fn run_git_cmd(dir: &std::path::Path, args: &[&str]) {

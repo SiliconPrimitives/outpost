@@ -5,6 +5,8 @@ use std::path::PathBuf;
 pub struct HubConfig {
     #[serde(default = "default_listen")]
     pub listen: String,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: Option<PathBuf>,
     #[serde(default)]
     pub tls_cert: Option<PathBuf>,
     #[serde(default)]
@@ -32,6 +34,13 @@ pub struct HubConfig {
 fn default_listen() -> String {
     "127.0.0.1:8443".to_string()
 }
+fn default_data_dir() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME") {
+        Some(PathBuf::from(home).join(".outpost-hub"))
+    } else {
+        Some(PathBuf::from("./outpost-hub-data"))
+    }
+}
 fn default_heartbeat_interval_ms() -> u64 {
     15_000
 }
@@ -55,6 +64,7 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            data_dir: default_data_dir(),
             tls_cert: None,
             tls_key: None,
             worker_token: None,

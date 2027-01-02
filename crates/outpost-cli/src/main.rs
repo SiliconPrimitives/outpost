@@ -28,6 +28,8 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         listen: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         #[arg(long, env = "OUTPOST_WORKER_TOKEN")]
         worker_token: Option<String>,
         #[arg(long, env = "OUTPOST_CLIENT_TOKEN")]
@@ -136,6 +138,7 @@ async fn main() -> Result<()> {
         Commands::Hub {
             config,
             listen,
+            data_dir,
             worker_token,
             client_token,
             admin_token,
@@ -146,6 +149,9 @@ async fn main() -> Result<()> {
             let mut cfg: HubConfig = load_toml(config)?;
             if let Some(v) = listen {
                 cfg.listen = v;
+            }
+            if data_dir.is_some() {
+                cfg.data_dir = data_dir;
             }
             if worker_token.is_some() {
                 cfg.worker_token = worker_token;

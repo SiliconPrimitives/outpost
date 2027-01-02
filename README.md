@@ -119,6 +119,7 @@ outpost hub --config examples/hub.toml
 | TOML Key | CLI Flag / Env Var | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `listen` | `--listen` | `"127.0.0.1:8443"` | Bind address for HTTP `/api/v1/*` and WebSockets (`/ws/worker`, `/ws/client`). |
+| `data_dir` | `--data-dir` | `~/.outpost-hub` | Directory for persisting `state.json` (sessions & worker epochs) so Hub restarts are transparent even mid-`wait_task`. |
 | `tls_cert`, `tls_key` | `--tls-cert`, `--tls-key` | *(none)* | PEM certificate and private key for `wss://` / `https://` (`rustls`). Omit for plaintext on a private LAN/Tailscale/WireGuard. |
 | `worker_token` | `--worker-token` / `OUTPOST_WORKER_TOKEN` | *(none)* | Optional Bearer token required for `/ws/worker`. |
 | `client_token` | `--client-token` / `OUTPOST_CLIENT_TOKEN` | *(none)* | Optional Bearer token required for `/ws/client`. |

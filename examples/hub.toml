@@ -1,6 +1,9 @@
 # Example Outpost Hub configuration
 listen = "0.0.0.0:8443"
 
+# Directory for persisting Hub session/worker state across Hub restarts (default ~/.outpost-hub)
+# data_dir = "/var/lib/outpost-hub"
+
 # Optional TLS (pure-Rust rustls)
 # tls_cert = "/etc/outpost/cert.pem"
 # tls_key = "/etc/outpost/key.pem"
